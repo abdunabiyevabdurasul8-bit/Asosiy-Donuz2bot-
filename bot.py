@@ -5646,7 +5646,7 @@ async def text_handler(update, context):
 
             return
 
-        if autopay_active(context):
+        if not is_child_bot(context):
             await autopay_start_deposit(update, context, u, amount)
             return
 
@@ -6029,11 +6029,6 @@ async def photo_handler(update, context):
     photo_id = (
         update.message.photo[-1].file_id
     )
-
-    auto_pid = context.user_data.get("auto_payment_id")
-    if auto_pid:
-        if await autopay_attach_receipt(update, context, u, auto_pid, photo_id):
-            return
 
     c = conn()
 
@@ -8383,7 +8378,23 @@ def start_autopay():
 
 
 async def autopay_start_deposit(update, context, u, amount):
-    """Avto rejimda noyob summa beradi. True = ishlandi."""
+    """Faqat avto rejim: noyob summa beradi. Qo'lda chek oqimi yo'q."""
+    if not AUTOPAY_STATE["running"] or not autopay_setting_on():
+        context.user_data.pop("state", None)
+        await update.message.reply_text(
+            "⚠️ Avto to'lov hozir ishlamayapti. Birozdan keyin qayta urinib ko'ring.",
+            reply_markup=main_menu(),
+        )
+        if autopay_setting_on() and ADMIN_ID and time.time() - AUTOPAY_STATE.get("warn_at", 0) > 600:
+            AUTOPAY_STATE["warn_at"] = time.time()
+            await asyncio.to_thread(
+                _tg_send_sync, ADMIN_ID,
+                "⚠️ Mijoz balans to'ldirmoqchi, lekin avto to'lov ishlamayapti.\n"
+                f"Sabab: {AUTOPAY_STATE['error'] or 'userbot hali ulanmagan'}\n"
+                "Admin panel → 🤖 Avto to'lov bo'limini tekshiring.",
+            )
+        return True
+
     if amount != amount.to_integral_value() or amount < AUTOPAY_MIN or amount > AUTOPAY_MAX:
         await update.message.reply_text(
             f"❌ Summa butun son bo'lishi va {AUTOPAY_MIN:,} dan {AUTOPAY_MAX:,} so'mgacha bo'lishi kerak."
@@ -8395,11 +8406,8 @@ async def autopay_start_deposit(update, context, u, amount):
         await update.message.reply_text("❌ Hozir band, birozdan keyin qayta urinib ko'ring.")
         return True
     pid, final = res
-    context.user_data.update({
-        "state": "waiting_receipt",
-        "deposit_amount": float(final),
-        "auto_payment_id": int(pid),
-    })
+    context.user_data.pop("state", None)
+    context.user_data.pop("deposit_amount", None)
     card = get_setting("payment_card", PAYMENT_CARD)
     extra = ""
     if final != base:
@@ -8409,60 +8417,12 @@ async def autopay_start_deposit(update, context, u, amount):
         f"`{card}`\n\n"
         f"💰 O'tkazing: *{final:,} so'm*{extra}\n\n"
         "⚠️ Aynan shu summani o'tkazing (tiyinigacha).\n"
-        f"⏳ Buyurtma {AUTOPAY_TTL_MIN} daqiqa amal qiladi.\n"
-        "🤖 To'lov avtomatik qabul qilinadi, chek yuborish shart emas.\n"
-        "Avto ishlamasa, 📸 chekni shu yerga yuboring, admin tekshiradi.",
+        f"⏳ Buyurtma {AUTOPAY_TTL_MIN} daqiqa amal qiladi.\n\n"
+        "🤖 To'lov avtomatik qabul qilinadi. Chek yuborish shart emas, "
+        "pul tushishi bilan balansingizga qo'shiladi.",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel")]]),
     )
-    return True
-
-
-async def autopay_attach_receipt(update, context, u, auto_pid, photo_id):
-    """Avto buyurtmaga chek biriktiradi. True = ishlandi (eski oqimga o'tmaydi)."""
-    c = conn()
-    try:
-        row = c.execute("SELECT * FROM payments WHERE id=? AND user_id=?", (int(auto_pid), int(u.id))).fetchone()
-        if not row:
-            return False
-        if row["status"] == "approved":
-            context.user_data.clear()
-            await update.message.reply_text("✅ To'lovingiz allaqachon avtomatik qabul qilingan.")
-            return True
-        if row["status"] != "auto_pending":
-            return False
-        cur = c.execute(
-            "UPDATE payments SET photo_id=? WHERE id=? AND status='auto_pending'", (str(photo_id), int(auto_pid))
-        )
-        c.commit()
-        if cur.rowcount != 1:
-            context.user_data.clear()
-            await update.message.reply_text("✅ To'lovingiz allaqachon qabul qilingan.")
-            return True
-    finally:
-        c.close()
-
-    await update.message.reply_text(
-        "✅ Chek adminga yuborildi.\n"
-        "Avto to'lov tushsa, balans darrov qo'shiladi. Aks holda admin tekshiradi."
-    )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Qabul qilish", callback_data=f"payok:{auto_pid}"),
-        InlineKeyboardButton("❌ Rad etish", callback_data=f"payno:{auto_pid}"),
-    ]])
-    await context.bot.send_photo(
-        bot_admin_id(context),
-        photo_id,
-        caption=(
-            f"💳 TO'LOV #{auto_pid} (🤖 avto kutilmoqda)\n\n"
-            f"👤 User ID: {u.id}\n"
-            f"👤 @{u.username or 'username yo‘q'}\n"
-            f"💰 So'ralgan: {float(row['requested_amount']):,.0f} so'm\n"
-            f"🕐 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        ),
-        reply_markup=kb,
-    )
-    context.user_data.clear()
     return True
 
 
