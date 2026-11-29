@@ -1659,6 +1659,7 @@ def build_application(token, child=False):
         app.job_queue.run_repeating(check_orders, interval=15, first=10)
         if not child:
             app.job_queue.run_repeating(manage_child_bots, interval=60, first=5)
+            app.job_queue.run_repeating(autopay_expire_job, interval=60, first=20)
     return app
 
 
@@ -3968,6 +3969,7 @@ def admin_kb(context=None):
         ],
     ]
     if show_platform_controls:
+        rows.append([InlineKeyboardButton("🤖 Avto to'lov", callback_data="adm_autopay")])
         rows.append([InlineKeyboardButton("🔄 Katalog", callback_data="a_sync")])
         rows.append([InlineKeyboardButton("🎮 Roblox katalogi (YuPay)", callback_data="a_yupay_roblox_sync")])
     return InlineKeyboardMarkup(rows)
@@ -5644,6 +5646,10 @@ async def text_handler(update, context):
 
             return
 
+        if autopay_active(context):
+            await autopay_start_deposit(update, context, u, amount)
+            return
+
         context.user_data.update({
             "state": "waiting_receipt",
             "deposit_amount": float(amount)
@@ -6024,6 +6030,11 @@ async def photo_handler(update, context):
         update.message.photo[-1].file_id
     )
 
+    auto_pid = context.user_data.get("auto_payment_id")
+    if auto_pid:
+        if await autopay_attach_receipt(update, context, u, auto_pid, photo_id):
+            return
+
     c = conn()
 
     try:
@@ -6189,7 +6200,7 @@ async def payment_action(update, context):
 
         return
 
-    if payment["status"] != "pending":
+    if payment["status"] not in ("pending", "auto_pending"):
 
         await q.message.reply_text(
             "⚠️ Bu to'lov allaqachon ko'rilgan."
@@ -6207,6 +6218,7 @@ async def payment_action(update, context):
             SET status='rejected',
                 approved_at=?
             WHERE id=?
+              AND status IN ('pending','auto_pending')
             """,
             (
                 datetime.now().isoformat(),
@@ -7435,7 +7447,7 @@ async def admin_text_handler(update, context):
 
             return True
 
-        if payment["status"] != "pending":
+        if payment["status"] not in ("pending", "auto_pending"):
 
             c.close()
 
@@ -7447,13 +7459,14 @@ async def admin_text_handler(update, context):
 
             return True
 
-        c.execute(
+        upd = c.execute(
             """
             UPDATE payments
             SET status='approved',
                 approved_amount=?,
                 approved_at=?
             WHERE id=?
+              AND status IN ('pending','auto_pending')
             """,
             (
                 float(amount),
@@ -7461,6 +7474,19 @@ async def admin_text_handler(update, context):
                 pid
             )
         )
+
+        if upd.rowcount != 1:
+
+            c.rollback()
+            c.close()
+
+            context.user_data.clear()
+
+            await update.message.reply_text(
+                "⚠️ Bu to'lov allaqachon ko'rilgan (avto qabul qilingan bo'lishi mumkin)."
+            )
+
+            return True
 
         c.commit()
         c.close()
@@ -7982,6 +8008,558 @@ async def check_orders(context):
             )
 
 
+import time
+
+# ============================================================
+# AVTO TO'LOV (Telethon userbot: HUMOcard / CardXabar)
+# ============================================================
+# Render Environment: API_ID, API_HASH, SESSION_STRING (+ requirements: telethon)
+# Humo/Cardxabar xabarlari keladigan akkaunt sessiyasi bo'lishi shart.
+
+AUTOPAY_API_ID = os.getenv("API_ID", "").strip()
+AUTOPAY_API_HASH = os.getenv("API_HASH", "").strip()
+AUTOPAY_SESSION = os.getenv("SESSION_STRING", "").strip()
+AUTOPAY_MIN = 1000
+AUTOPAY_MAX = 10_000_000
+AUTOPAY_TTL_MIN = 15
+AUTOPAY_BOT_KEYS = ("humo", "xabar", "uzcard")
+AUTOPAY_LOCK = threading.Lock()
+AUTOPAY_STATE = {"running": False, "error": "", "account": "", "last_msg": ""}
+
+
+def ensure_autopay_schema():
+    c = main_conn()
+    try:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS auto_payment_log(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT DEFAULT '',
+                amount REAL DEFAULT 0,
+                payment_id INTEGER DEFAULT 0,
+                user_id INTEGER DEFAULT 0,
+                result TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                raw_text TEXT DEFAULT '',
+                msg_key TEXT DEFAULT '',
+                created_at TEXT
+            )
+        """)
+        c.commit()
+    finally:
+        c.close()
+
+
+def autopay_setting_on():
+    c = main_conn()
+    try:
+        r = c.execute("SELECT value FROM settings WHERE key=?", ("autopay_enabled",)).fetchone()
+        return (r["value"] if r else "1") != "0"
+    finally:
+        c.close()
+
+
+def autopay_active(context):
+    """Avto to'lov foydalanuvchiga ko'rsatiladimi (faqat asosiy bot, userbot ulangan, yoqilgan)."""
+    try:
+        if is_child_bot(context):
+            return False
+        return bool(AUTOPAY_STATE["running"]) and autopay_setting_on()
+    except Exception:
+        return False
+
+
+def autopay_son_ol(s):
+    s = s.replace("\u00a0", " ").replace(" ", "").strip()
+    if not s:
+        return None
+    if "." in s and "," in s:
+        if s.rfind(".") > s.rfind(","):
+            s = s.replace(",", "")
+        else:
+            s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        a, b = s.rsplit(",", 1)
+        s = a.replace(",", "") + ("." + b if len(b) == 2 else b)
+    elif "." in s:
+        a, b = s.rsplit(".", 1)
+        s = a.replace(".", "") + ("." + b if len(b) == 2 else b)
+    try:
+        return int(float(s))
+    except ValueError:
+        return None
+
+
+def autopay_parse_amount(text):
+    pats = [
+        r"➕\s*([\d][\d\s\u00a0.,]*)",
+        r"([\d][\d\s\u00a0.,]*)\s*(?:UZS|uzs|so['‘’`ʻ]?m|сум)",
+    ]
+    for p in pats:
+        m = re.search(p, text)
+        if m:
+            v = autopay_son_ol(m.group(1))
+            if v:
+                return v
+    return None
+
+
+def autopay_is_income(text):
+    t = text.lower()
+    if "➖" in text:
+        return False
+    return any(b in t for b in ("➕", "пополн", "kirim", "tushum", "to'ldirish", "popolnenie"))
+
+
+def autopay_log(c, source, amount, pid, uid, result, note, raw, msg_key=""):
+    c.execute(
+        "INSERT INTO auto_payment_log(source,amount,payment_id,user_id,result,note,raw_text,msg_key,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (source, float(amount or 0), int(pid or 0), int(uid or 0), result, note,
+         (raw or "")[:500], msg_key or "", datetime.now().isoformat()),
+    )
+
+
+def autopay_create(uid, base):
+    """Noyob summali avto buyurtma yaratadi. (payment_id, summa) yoki None qaytaradi."""
+    with AUTOPAY_LOCK:
+        c = main_conn()
+        try:
+            now = datetime.now()
+            cutoff = (now - timedelta(minutes=AUTOPAY_TTL_MIN)).isoformat()
+            c.execute(
+                "UPDATE payments SET status='auto_cancelled' "
+                "WHERE user_id=? AND status='auto_pending' AND COALESCE(photo_id,'')=''",
+                (int(uid),),
+            )
+            rows = c.execute(
+                "SELECT requested_amount FROM payments WHERE status='auto_pending' AND created_at>=?",
+                (cutoff,),
+            ).fetchall()
+            busy = {int(round(float(r[0] or 0))) for r in rows}
+            amount = None
+            for add in range(0, 100):
+                if base + add not in busy:
+                    amount = base + add
+                    break
+            if amount is None:
+                c.rollback()
+                return None
+            cur = c.execute(
+                "INSERT INTO payments (user_id, amount, requested_amount, approved_amount, photo_id, status, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (int(uid), float(amount), float(amount), 0.0, "", "auto_pending", now.isoformat()),
+            )
+            pid = cur.lastrowid
+            if pid is None:
+                row = c.execute(
+                    "SELECT id FROM payments WHERE user_id=? AND status='auto_pending' ORDER BY id DESC LIMIT 1",
+                    (int(uid),),
+                ).fetchone()
+                pid = row["id"] if row else None
+            c.commit()
+            return (pid, amount) if pid else None
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            log.exception("Avto buyurtma yaratishda xato")
+            return None
+        finally:
+            c.close()
+
+
+def autopay_process(amount, raw, source, msg_key):
+    """Userbot xabaridan kelgan summa bo'yicha buyurtmani topadi va balansga qo'shadi."""
+    with AUTOPAY_LOCK:
+        c = main_conn()
+        try:
+            if msg_key:
+                if c.execute("SELECT 1 FROM auto_payment_log WHERE msg_key=?", (msg_key,)).fetchone():
+                    return None
+            r = c.execute("SELECT value FROM settings WHERE key=?", ("autopay_enabled",)).fetchone()
+            if r and r["value"] == "0":
+                autopay_log(c, source, amount, 0, 0, "off", "Avto to'lov o'chirilgan", raw, msg_key)
+                c.commit()
+                return {"result": "off", "amount": amount}
+            cutoff = (datetime.now() - timedelta(minutes=AUTOPAY_TTL_MIN)).isoformat()
+            row = c.execute(
+                "SELECT id, user_id FROM payments WHERE status='auto_pending' AND created_at>=? "
+                "AND ABS(requested_amount-?)<0.5 ORDER BY id DESC LIMIT 1",
+                (cutoff, float(amount)),
+            ).fetchone()
+            if not row:
+                autopay_log(c, source, amount, 0, 0, "unmatched",
+                            "Pul tushdi, lekin mos buyurtma topilmadi yoki muddati tugagan", raw, msg_key)
+                c.commit()
+                return {"result": "unmatched", "amount": amount}
+            pid, uid = int(row["id"]), int(row["user_id"])
+            now = datetime.now().isoformat()
+            cur = c.execute(
+                "UPDATE payments SET status='approved', approved_amount=?, approved_at=? "
+                "WHERE id=? AND status='auto_pending'",
+                (float(amount), now, pid),
+            )
+            if cur.rowcount != 1:
+                c.rollback()
+                c2 = main_conn()
+                try:
+                    autopay_log(c2, source, amount, pid, uid, "unmatched",
+                                "Buyurtma bir vaqtda boshqa yo'l bilan ko'rib chiqilgan", raw, msg_key)
+                    c2.commit()
+                finally:
+                    c2.close()
+                return {"result": "unmatched", "amount": amount}
+            c.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (float(amount), uid))
+            c.execute(
+                "INSERT INTO balance_history(user_id,amount,type,note,created_at) VALUES(?,?,?,?,?)",
+                (uid, float(amount), "deposit", f"Avto to'lov #{pid}", now),
+            )
+            autopay_log(c, source, amount, pid, uid, "success", "Avto qabul qilindi", raw, msg_key)
+            c.commit()
+            b = c.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+            return {"result": "success", "amount": amount, "user_id": uid, "payment_id": pid,
+                    "balance": float(b["balance"]) if b else 0.0}
+        except Exception as e:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            log.exception("Avto to'lovni qayta ishlashda xato")
+            try:
+                c2 = main_conn()
+                autopay_log(c2, source, amount, 0, 0, "error", f"Xato: {str(e)[:150]}", raw, msg_key)
+                c2.commit()
+                c2.close()
+            except Exception:
+                pass
+            return {"result": "error", "amount": amount}
+        finally:
+            c.close()
+
+
+def autopay_expire_sync():
+    with AUTOPAY_LOCK:
+        c = main_conn()
+        try:
+            cutoff = (datetime.now() - timedelta(minutes=AUTOPAY_TTL_MIN)).isoformat()
+            rows = c.execute(
+                "SELECT id, user_id, requested_amount, COALESCE(photo_id,'') AS pid_photo "
+                "FROM payments WHERE status='auto_pending' AND created_at<?",
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                if r["pid_photo"]:
+                    # chek yuborilgan: admin qo'lda ko'radi
+                    c.execute("UPDATE payments SET status='pending' WHERE id=? AND status='auto_pending'", (r["id"],))
+                    continue
+                cur = c.execute(
+                    "UPDATE payments SET status='auto_expired' WHERE id=? AND status='auto_pending'", (r["id"],)
+                )
+                if cur.rowcount == 1:
+                    autopay_log(c, "", r["requested_amount"], r["id"], r["user_id"], "expired",
+                                "Buyurtma muddati tugadi, to'lov tushmadi", "")
+            c.commit()
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            log.exception("Avto buyurtmalarni tozalashda xato")
+        finally:
+            c.close()
+
+
+async def autopay_expire_job(context):
+    await asyncio.to_thread(autopay_expire_sync)
+
+
+def _tg_send_sync(chat_id, text):
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=20,
+        )
+    except Exception:
+        log.exception("Avto to'lov xabarini yuborishda xato")
+
+
+async def _autopay_run():
+    from telethon import TelegramClient, events
+    from telethon.sessions import StringSession
+
+    client = TelegramClient(StringSession(AUTOPAY_SESSION), int(AUTOPAY_API_ID), AUTOPAY_API_HASH)
+    await client.connect()
+    if not await client.is_user_authorized():
+        AUTOPAY_STATE["running"] = False
+        AUTOPAY_STATE["error"] = "SESSION_STRING yaroqsiz yoki bekor qilingan"
+        log.error("Avto to'lov: SESSION_STRING yaroqsiz. gen_session.py bilan yangisini oling.")
+        await client.disconnect()
+        return False
+
+    me = await client.get_me()
+    AUTOPAY_STATE.update({"running": True, "error": "", "account": f"{me.first_name} ({me.id})"})
+    log.info("Avto to'lov userbot ishga tushdi: %s", AUTOPAY_STATE["account"])
+
+    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+    async def on_msg(event):
+        try:
+            sender = await event.get_sender()
+            uname = (getattr(sender, "username", "") or "").lower()
+            if not getattr(sender, "bot", False) or not any(k in uname for k in AUTOPAY_BOT_KEYS):
+                return
+            text = event.raw_text or ""
+            if not autopay_is_income(text):
+                return
+            amount = autopay_parse_amount(text)
+            AUTOPAY_STATE["last_msg"] = datetime.now().strftime("%d.%m %H:%M")
+            log.info("Avto to'lov xabari: @%s summa=%s", uname, amount)
+            if not amount:
+                return
+            res = await asyncio.to_thread(
+                autopay_process, amount, text, uname, f"{event.chat_id}:{event.id}"
+            )
+            if not res:
+                return
+            if res["result"] == "success":
+                await asyncio.to_thread(
+                    _tg_send_sync, res["user_id"],
+                    f"✅ To'lovingiz qabul qilindi!\n💰 Summa: {res['amount']:,.0f} so'm\n"
+                    f"💼 Balansingiz: {res['balance']:,.0f} so'm",
+                )
+                if ADMIN_ID:
+                    await asyncio.to_thread(
+                        _tg_send_sync, ADMIN_ID,
+                        f"🤖 Avto to'lov ✅\n👤 User: {res['user_id']}\n💰 {res['amount']:,.0f} so'm\n"
+                        f"🧾 To'lov #{res['payment_id']}",
+                    )
+            elif res["result"] in ("unmatched", "error") and ADMIN_ID:
+                await asyncio.to_thread(
+                    _tg_send_sync, ADMIN_ID,
+                    f"🤖 Avto to'lov ❌\n💰 {res['amount']:,.0f} so'm tushdi, lekin buyurtma topilmadi.\n"
+                    "Admin panel → 🤖 Avto to'lov → ❌ Muvaffaqiyatsiz bo'limini ko'ring.",
+                )
+        except Exception:
+            log.exception("Avto to'lov xabarini o'qishda xato")
+
+    await client.run_until_disconnected()
+    AUTOPAY_STATE["running"] = False
+    return True
+
+
+def _autopay_thread():
+    while True:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            ok = loop.run_until_complete(_autopay_run())
+            if ok is False:
+                return  # sessiya yaroqsiz: qayta urinish befoyda
+        except Exception as e:
+            AUTOPAY_STATE["running"] = False
+            AUTOPAY_STATE["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            log.exception("Avto to'lov userbot xatosi, 30 soniyadan keyin qayta uriniladi")
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+        time.sleep(30)
+
+
+def start_autopay():
+    if not (AUTOPAY_API_ID and AUTOPAY_API_HASH and AUTOPAY_SESSION):
+        AUTOPAY_STATE["error"] = "API_ID / API_HASH / SESSION_STRING Environment'da yo'q"
+        log.warning("Avto to'lov o'chiq: %s", AUTOPAY_STATE["error"])
+        return
+    try:
+        import telethon  # noqa: F401
+    except ImportError:
+        AUTOPAY_STATE["error"] = "telethon o'rnatilmagan (requirements.txt ga telethon qo'shing)"
+        log.warning("Avto to'lov o'chiq: %s", AUTOPAY_STATE["error"])
+        return
+    threading.Thread(target=_autopay_thread, daemon=True, name="autopay").start()
+
+
+async def autopay_start_deposit(update, context, u, amount):
+    """Avto rejimda noyob summa beradi. True = ishlandi."""
+    if amount != amount.to_integral_value() or amount < AUTOPAY_MIN or amount > AUTOPAY_MAX:
+        await update.message.reply_text(
+            f"❌ Summa butun son bo'lishi va {AUTOPAY_MIN:,} dan {AUTOPAY_MAX:,} so'mgacha bo'lishi kerak."
+        )
+        return True
+    base = int(amount)
+    res = await asyncio.to_thread(autopay_create, u.id, base)
+    if not res:
+        await update.message.reply_text("❌ Hozir band, birozdan keyin qayta urinib ko'ring.")
+        return True
+    pid, final = res
+    context.user_data.update({
+        "state": "waiting_receipt",
+        "deposit_amount": float(final),
+        "auto_payment_id": int(pid),
+    })
+    card = get_setting("payment_card", PAYMENT_CARD)
+    extra = ""
+    if final != base:
+        extra = f"\nℹ️ {base:,} so'm band bo'lgani uchun {final - base} so'm qo'shildi."
+    await update.message.reply_text(
+        "💳 To'lov kartasi:\n\n"
+        f"`{card}`\n\n"
+        f"💰 O'tkazing: *{final:,} so'm*{extra}\n\n"
+        "⚠️ Aynan shu summani o'tkazing (tiyinigacha).\n"
+        f"⏳ Buyurtma {AUTOPAY_TTL_MIN} daqiqa amal qiladi.\n"
+        "🤖 To'lov avtomatik qabul qilinadi, chek yuborish shart emas.\n"
+        "Avto ishlamasa, 📸 chekni shu yerga yuboring, admin tekshiradi.",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel")]]),
+    )
+    return True
+
+
+async def autopay_attach_receipt(update, context, u, auto_pid, photo_id):
+    """Avto buyurtmaga chek biriktiradi. True = ishlandi (eski oqimga o'tmaydi)."""
+    c = conn()
+    try:
+        row = c.execute("SELECT * FROM payments WHERE id=? AND user_id=?", (int(auto_pid), int(u.id))).fetchone()
+        if not row:
+            return False
+        if row["status"] == "approved":
+            context.user_data.clear()
+            await update.message.reply_text("✅ To'lovingiz allaqachon avtomatik qabul qilingan.")
+            return True
+        if row["status"] != "auto_pending":
+            return False
+        cur = c.execute(
+            "UPDATE payments SET photo_id=? WHERE id=? AND status='auto_pending'", (str(photo_id), int(auto_pid))
+        )
+        c.commit()
+        if cur.rowcount != 1:
+            context.user_data.clear()
+            await update.message.reply_text("✅ To'lovingiz allaqachon qabul qilingan.")
+            return True
+    finally:
+        c.close()
+
+    await update.message.reply_text(
+        "✅ Chek adminga yuborildi.\n"
+        "Avto to'lov tushsa, balans darrov qo'shiladi. Aks holda admin tekshiradi."
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Qabul qilish", callback_data=f"payok:{auto_pid}"),
+        InlineKeyboardButton("❌ Rad etish", callback_data=f"payno:{auto_pid}"),
+    ]])
+    await context.bot.send_photo(
+        bot_admin_id(context),
+        photo_id,
+        caption=(
+            f"💳 TO'LOV #{auto_pid} (🤖 avto kutilmoqda)\n\n"
+            f"👤 User ID: {u.id}\n"
+            f"👤 @{u.username or 'username yo‘q'}\n"
+            f"💰 So'ralgan: {float(row['requested_amount']):,.0f} so'm\n"
+            f"🕐 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        ),
+        reply_markup=kb,
+    )
+    context.user_data.clear()
+    return True
+
+
+async def autopay_admin(update, context):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID or is_child_bot(context):
+        try:
+            await q.answer("Bu bo'lim faqat asosiy admin uchun.", show_alert=True)
+        except Exception:
+            pass
+        return
+    try:
+        await q.answer()
+    except Exception:
+        pass
+    d = q.data
+
+    if d == "adm_autopay_toggle":
+        set_setting("autopay_enabled", "0" if autopay_setting_on() else "1")
+        d = "adm_autopay"
+
+    if d in ("adm_autopay_ok", "adm_autopay_fail"):
+        ok = d == "adm_autopay_ok"
+        c = main_conn()
+        try:
+            if ok:
+                rows = c.execute(
+                    "SELECT * FROM auto_payment_log WHERE result='success' ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM auto_payment_log WHERE result<>'success' ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+        finally:
+            c.close()
+        title = "✅ MUVAFFAQIYATLI AVTO TO'LOVLAR" if ok else "❌ MUVAFFAQIYATSIZ AVTO TO'LOVLAR"
+        text = title + "\n\n"
+        if not rows:
+            text += "Hali yo'q."
+        labels = {"unmatched": "Buyurtma topilmadi", "expired": "Muddati tugadi",
+                  "off": "Avto o'chiq edi", "error": "Xato"}
+        for r in rows:
+            t = str(r["created_at"] or "")[:16].replace("T", " ")
+            if ok:
+                text += f"#{r['payment_id']} | User {r['user_id']}\n💰 {r['amount']:,.0f} so'm\n🕐 {t}\n\n"
+            else:
+                text += (
+                    f"⚠️ {labels.get(r['result'], r['result'])}\n"
+                    f"💰 {r['amount']:,.0f} so'm"
+                    + (f" | User {r['user_id']}" if r["user_id"] else "")
+                    + f"\n📝 {r['note']}\n🕐 {t}\n\n"
+                )
+        await q.message.reply_text(text[:4000])
+        return
+
+    # asosiy holat oynasi
+    today = datetime.now().strftime("%Y-%m-%d")
+    c = main_conn()
+    try:
+        def stat(since=""):
+            rows = c.execute(
+                "SELECT result, COUNT(*) AS n, COALESCE(SUM(amount),0) AS s FROM auto_payment_log "
+                "WHERE created_at>=? GROUP BY result",
+                (since,),
+            ).fetchall()
+            return {r["result"]: (int(r["n"]), float(r["s"])) for r in rows}
+        st_today, st_all = stat(today), stat("")
+    finally:
+        c.close()
+
+    def fmt_stat(st):
+        ok_n, ok_s = st.get("success", (0, 0))
+        bad_n = sum(n for k, (n, s) in st.items() if k != "success")
+        return f"✅ {ok_n} ta ({ok_s:,.0f} so'm) | ❌ {bad_n} ta"
+
+    on = autopay_setting_on()
+    userbot = (
+        f"🟢 Ulangan: {AUTOPAY_STATE['account']}" if AUTOPAY_STATE["running"]
+        else f"🔴 Ulanmagan: {AUTOPAY_STATE['error'] or 'ishga tushmoqda...'}"
+    )
+    text = (
+        "🤖 AVTO TO'LOV\n\n"
+        f"Holati: {'🟢 Yoqilgan' if on else '🔴 O‘chirilgan'}\n"
+        f"Userbot: {userbot}\n"
+        f"Oxirgi xabar: {AUTOPAY_STATE['last_msg'] or '—'}\n\n"
+        f"📅 Bugun: {fmt_stat(st_today)}\n"
+        f"📊 Jami: {fmt_stat(st_all)}"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔴 O‘chirish" if on else "🟢 Yoqish", callback_data="adm_autopay_toggle")],
+        [InlineKeyboardButton("✅ Muvaffaqiyatli", callback_data="adm_autopay_ok"),
+         InlineKeyboardButton("❌ Muvaffaqiyatsiz", callback_data="adm_autopay_fail")],
+        [InlineKeyboardButton("🔄 Yangilash", callback_data="adm_autopay")],
+    ])
+    await q.message.reply_text(text, reply_markup=kb)
+
+
 # ============================================================
 # RATING
 # ============================================================
@@ -7994,87 +8572,75 @@ async def rating_callback(update, context):
 
         return
 
-    period = q.data.split(
-        ":"
-    )[1]
+    try:
+        await q.answer()
+    except Exception:
+        pass
 
-    days = (
-        7
-        if period == "week"
-        else 30
-    )
+    period = q.data.split(":")[1]
 
-    start = (
-        datetime.now()
-        -
-        timedelta(days=days)
-    ).isoformat()
+    if period == "week":
+        title, since = "1 HAFTALIK", (datetime.now() - timedelta(days=7)).isoformat()
+    elif period == "month":
+        title, since = "1 OYLIK", (datetime.now() - timedelta(days=30)).isoformat()
+    else:
+        title, since = "UMUMIY", ""
 
-    c = conn()
+    # Reyting = haqiqiy sarflangan pul (balans tarixi). Qaytarilgan (refund) summalar ayiriladi.
+    try:
+        c = main_conn()
+        try:
+            rows = c.execute(
+                """
+                SELECT
+                    user_id,
+                    COALESCE(SUM(CASE WHEN type IN ('order_hold','purchase','order_refund','refund')
+                                      THEN -amount ELSE 0 END), 0) AS spent,
+                    COALESCE(SUM(CASE WHEN type IN ('order_hold','purchase')
+                                      THEN 1 ELSE 0 END), 0) AS orders
+                FROM balance_history
+                WHERE created_at>=?
+                GROUP BY user_id
+                ORDER BY spent DESC
+                LIMIT 20
+                """,
+                (since,)
+            ).fetchall()
 
-    rows = c.execute(
-        """
-        SELECT
-            u.user_id,
-            u.username,
-            u.first_name,
-            COUNT(o.id) AS orders,
-            COALESCE(
-                SUM(o.sale_price),
-                0
-            ) AS spent
-        FROM users u
-        LEFT JOIN orders o
-          ON u.user_id=o.user_id
-         AND o.created_at>=?
-        GROUP BY u.user_id
-        ORDER BY spent DESC
-        LIMIT 20
-        """,
-        (
-            start,
-        )
-    ).fetchall()
+            result = []
+            for r in rows:
+                spent = float(r["spent"] or 0)
+                if spent <= 0:
+                    continue
+                u = c.execute(
+                    "SELECT username, first_name FROM users WHERE user_id=?",
+                    (r["user_id"],)
+                ).fetchone()
+                result.append((r["user_id"], u, int(r["orders"] or 0), spent))
+        finally:
+            c.close()
+    except Exception:
+        log.exception("Reytingni hisoblashda xato")
+        await q.message.reply_text("❌ Reytingni hisoblashda xatolik. Logni tekshiring.")
+        return
 
-    c.close()
+    medals = ["🥇", "🥈", "🥉"]
+    text = f"🏆 {title} REYTING\n(sarflangan pul bo'yicha)\n\n"
 
-    title = (
-        "1 HAFTALIK"
-        if period == "week"
-        else "1 OYLIK"
-    )
-
-    text = (
-        f"🏆 {title} REYTING\n\n"
-    )
-
-    n = 1
-
-    for r in rows:
-
-        if r["spent"] <= 0:
-
-            continue
-
+    for n, (uid, u, orders, spent) in enumerate(result, 1):
+        name = (u["first_name"] if u else "") or "User"
+        uname = (u["username"] if u else "") or "yo‘q"
         text += (
-            f"{n}. "
-            f"{r['first_name'] or 'User'} "
-            f"(@{r['username'] or 'yo‘q'})\n"
-            f"🆔 {r['user_id']}\n"
-            f"📦 Buyurtma: {r['orders']}\n"
-            f"💰 Xarid: "
-            f"{r['spent']:,.0f} so'm\n\n"
+            f"{medals[n - 1] if n <= 3 else str(n) + '.'} {name} (@{uname})\n"
+            f"🆔 {uid}\n"
+            f"📦 Buyurtma: {orders}\n"
+            f"💰 Sarflagan: {spent:,.0f} so'm\n\n"
         )
 
-        n += 1
-
-    if n == 1:
-
+    if not result:
         text += "Hali ma'lumot yo'q."
 
-    await q.message.reply_text(
-        text
-    )
+    await q.message.reply_text(text[:4000])
 
 
 # ============================================================
@@ -8163,6 +8729,13 @@ async def admin_callback(update, context):
             context
         )
 
+    elif d.startswith("adm_autopay"):
+
+        await autopay_admin(
+            update,
+            context
+        )
+
     elif d == "adm_payments":
 
         await admin_payments(
@@ -8192,6 +8765,12 @@ async def admin_callback(update, context):
                     InlineKeyboardButton(
                         "🏆 1 oylik",
                         callback_data="rating:month"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🏆 Umumiy",
+                        callback_data="rating:all"
                     )
                 ]
             ])
@@ -8693,6 +9272,7 @@ def main():
     CURRENT_DB.set(MAIN_DB)
     init_db()
     ensure_external_schema()
+    ensure_autopay_schema()
     sec_init()
 
     ensure_pubg()
@@ -8736,6 +9316,9 @@ def main():
 
     # Omonat muddatlarini fon rejimida tekshirish (har 30 soniyada).
     threading.Thread(target=omonat_worker, daemon=True, name="omonat-worker").start()
+
+    # Avto to'lov userbot (HUMOcard / CardXabar)
+    start_autopay()
 
     # --------------------------------------------------------
     # TELEGRAM APP
