@@ -416,7 +416,33 @@ def web_request_auth_code(user_id):
     return True, "Tasdiqlash kodi Telegram botingizga yuborildi."
 
 
+_web_fail = {}  # user_id -> [urinishlar vaqtlari]
+_web_fail_lock = threading.Lock()
+WEB_MAX_FAILS = 5
+WEB_FAIL_WINDOW = 600
+
+
+def _web_too_many_fails(user_id):
+    import time
+    now = time.time()
+    with _web_fail_lock:
+        lst = [t for t in _web_fail.get(int(user_id), []) if now - t < WEB_FAIL_WINDOW]
+        _web_fail[int(user_id)] = lst
+        if len(_web_fail) > 5000:
+            for k in [k for k, v in _web_fail.items() if not v or now - v[-1] >= WEB_FAIL_WINDOW]:
+                _web_fail.pop(k, None)
+        return len(lst) >= WEB_MAX_FAILS
+
+
+def _web_add_fail(user_id):
+    import time
+    with _web_fail_lock:
+        _web_fail.setdefault(int(user_id), []).append(time.time())
+
+
 def web_verify_auth_code(user_id, code):
+    if _web_too_many_fails(user_id):
+        return None
     _web_cleanup()
     c = main_conn()
     row = c.execute(
@@ -429,6 +455,7 @@ def web_verify_auth_code(user_id, code):
     ).fetchone()
     if not row:
         c.close()
+        _web_add_fail(user_id)
         return None
 
     c.execute("UPDATE web_auth_codes SET used=1 WHERE id=?", (row["id"],))
@@ -589,7 +616,8 @@ def web_create_order(payload, user_id):
             return {"ok": False, "error": "ID tekshirilmadi.", "details": check}
 
     # Mablag'ni yechish; order ma'lumotlari alohida jadvalga yozilmaydi.
-    add_balance(user_id, -price, "order_hold", f"Sayt buyurtmasi: {product_name}")
+    if not try_debit(user_id, price, "order_hold", f"Sayt buyurtmasi: {product_name}"):
+        return {"ok": False, "error": "Balans yetarli emas.", "required": float(price)}
     now_text = datetime.now(ZoneInfo("Asia/Tashkent")).strftime("%d.%m.%Y %H:%M:%S")
 
     if game_id == GRAND_MOBILE_GAME_ID:
@@ -653,7 +681,8 @@ _sec_lock = threading.Lock()
 def _sec_client_ip(handler):
     # Render proksi orqasida: haqiqiy IP X-Forwarded-For ning birinchi qiymati.
     xff = handler.headers.get("X-Forwarded-For", "")
-    ip = xff.split(",")[0].strip() if xff else ""
+    # Oxirgi qiymat proksi (Render) qo'shgani; birinchisini mijoz soxtalashtirishi mumkin.
+    ip = xff.split(",")[-1].strip() if xff else ""
     return ip or handler.client_address[0]
 
 
@@ -2053,7 +2082,9 @@ async def bay2game_telegram_confirm(update, context):
         await _b2tg_edit_or_replace(q, f"❌ Balans yetarli emas.\nKerak: {price:,.0f} so'm\nBalans: {balance_before:,.0f} so'm", reply_markup=None, parse_mode=None)
         return
 
-    add_balance(uid, -price, "purchase", f"Telegram {game_name} {product_name}")
+    if not try_debit(uid, price, "purchase", f"Telegram {game_name} {product_name}"):
+        await _b2tg_edit_or_replace(q, "❌ Balans yetarli emas.", reply_markup=None, parse_mode=None)
+        return
     api_status, api_data = None, {}
     order_id = "-"
     try:
@@ -2215,6 +2246,59 @@ def get_balance(uid):
         if r
         else Decimal("0")
     )
+
+
+def try_debit(uid, amount, tx_type="purchase", note=""):
+    """Balansni atomik yechadi: faqat yetarli bo'lsa. True/False qaytaradi."""
+    amount = Decimal(str(amount))
+    if amount <= 0:
+        return False
+    c = main_conn()
+    try:
+        cur = c.execute(
+            "UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
+            (float(amount), int(uid), float(amount))
+        )
+        if cur.rowcount != 1:
+            c.rollback()
+            return False
+        c.execute(
+            "INSERT INTO balance_history(user_id,amount,type,note,created_at) VALUES (?,?,?,?,?)",
+            (int(uid), -float(amount), tx_type, note, datetime.now().isoformat())
+        )
+        c.commit()
+        return True
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        log.exception("try_debit xatosi")
+        return False
+    finally:
+        c.close()
+
+
+def save_external_order(user_id, provider, service_type, provider_order_id, target,
+                        quantity=0, months=0, price=0, status="pending"):
+    """Tashqi provayder (Stars/Premium) buyurtmasini external_orders jadvaliga yozadi."""
+    c = main_conn()
+    try:
+        c.execute(
+            "INSERT INTO external_orders(user_id,provider,service_type,provider_order_id,target,quantity,months,price,status,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (int(user_id), str(provider), str(service_type), str(provider_order_id), str(target),
+             float(quantity or 0), int(months or 0), float(price or 0), str(status), datetime.now().isoformat())
+        )
+        c.commit()
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        log.exception("external_orders ga yozib bo'lmadi: %s", provider_order_id)
+    finally:
+        c.close()
 
 
 def add_balance(
@@ -4178,12 +4262,22 @@ async def handle_withdrawal_text(update, context, state, text):
                 await update.message.reply_text("❌ Balansingiz yetarli emas. So'rov yaratilmadi.", reply_markup=main_menu())
                 return True
             now = datetime.now().isoformat()
-            c.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (amount, uid))
-            c.execute(
+            upd = c.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?", (amount, uid, amount))
+            if upd.rowcount != 1:
+                c.rollback()
+                context.user_data.clear()
+                await update.message.reply_text("❌ Balansingiz yetarli emas. So'rov yaratilmadi.", reply_markup=main_menu())
+                return True
+            ins = c.execute(
                 "INSERT INTO withdrawals(user_id,amount,payment_details,status,created_at) VALUES(?,?,?,'pending',?)",
                 (uid, amount, details, now),
             )
-            request_id = c.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+            request_id = ins.lastrowid
+            if request_id is None:
+                request_id = c.execute(
+                    "SELECT id FROM withdrawals WHERE user_id=? AND created_at=? ORDER BY id DESC LIMIT 1",
+                    (uid, now),
+                ).fetchone()["id"]
             c.execute(
                 "INSERT INTO balance_history(user_id,amount,type,note,created_at) VALUES(?,?,?,?,?)",
                 (uid, -amount, "withdrawal_pending", f"Yechish so'rovi #{request_id}", now),
@@ -4311,7 +4405,9 @@ async def grand_confirm(update, context):
         )
         return
 
-    add_balance(uid, -price, "order_hold", f"Grand Mobile manual: {gc} GC")
+    if not try_debit(uid, price, "order_hold", f"Grand Mobile manual: {gc} GC"):
+        await q.message.reply_text("❌ Balans yetarli emas.", reply_markup=main_menu())
+        return
 
     # Buyurtma bazaga yozilmaydi: faqat mijoz va buyurtmalar kanaliga yuboriladi.
     order_id = "MANUAL"
@@ -5086,12 +5182,9 @@ async def confirm(update, context):
     # BALANSNI USHLAB TURISH
     # ========================================================
 
-    add_balance(
-        uid,
-        -price,
-        "order_hold",
-        f"Avtomatik buyurtma: {game_id}/{paket_id}"
-    )
+    if not try_debit(uid, price, "order_hold", f"Avtomatik buyurtma: {game_id}/{paket_id}"):
+        await q.message.reply_text("❌ Balans yetarli emas.", reply_markup=main_menu())
+        return
 
     # ========================================================
     # BAY2GAME
@@ -5272,14 +5365,22 @@ async def confirm(update, context):
         game_name = str(context.user_data.get("game_name") or context.user_data.get("offer_game_name") or context.user_data.get("selected_game_name") or "").strip()
         if not game_name:
             try:
-                game_row = conn().execute("SELECT name FROM games WHERE game_id=? LIMIT 1", (int(game_id),)).fetchone()
+                _gc = conn()
+                try:
+                    game_row = _gc.execute("SELECT name FROM games WHERE game_id=? LIMIT 1", (int(game_id),)).fetchone()
+                finally:
+                    _gc.close()
                 if game_row:
                     game_name = str(game_row["name"] if hasattr(game_row, "keys") else game_row[0])
             except Exception:
                 log.exception("Admin hisobotida o'yin nomini topib bo'lmadi")
         if not game_name:
             try:
-                product_row = conn().execute("SELECT game_name FROM products WHERE game_id=? AND paket_id=? LIMIT 1", (int(game_id), int(paket_id))).fetchone()
+                _pc = conn()
+                try:
+                    product_row = _pc.execute("SELECT game_name FROM products WHERE game_id=? AND paket_id=? LIMIT 1", (int(game_id), int(paket_id))).fetchone()
+                finally:
+                    _pc.close()
                 if product_row:
                     game_name = str(product_row["game_name"] if hasattr(product_row, "keys") else product_row[0])
             except Exception:
@@ -5646,7 +5747,7 @@ async def text_handler(update, context):
 
             return
 
-        if not is_child_bot(context):
+        if autopay_active(context):
             await autopay_start_deposit(update, context, u, amount)
             return
 
@@ -6029,6 +6130,11 @@ async def photo_handler(update, context):
     photo_id = (
         update.message.photo[-1].file_id
     )
+
+    auto_pid = context.user_data.get("auto_payment_id")
+    if auto_pid:
+        if await autopay_attach_receipt(update, context, u, auto_pid, photo_id):
+            return
 
     c = conn()
 
@@ -8378,23 +8484,7 @@ def start_autopay():
 
 
 async def autopay_start_deposit(update, context, u, amount):
-    """Faqat avto rejim: noyob summa beradi. Qo'lda chek oqimi yo'q."""
-    if not AUTOPAY_STATE["running"] or not autopay_setting_on():
-        context.user_data.pop("state", None)
-        await update.message.reply_text(
-            "⚠️ Avto to'lov hozir ishlamayapti. Birozdan keyin qayta urinib ko'ring.",
-            reply_markup=main_menu(),
-        )
-        if autopay_setting_on() and ADMIN_ID and time.time() - AUTOPAY_STATE.get("warn_at", 0) > 600:
-            AUTOPAY_STATE["warn_at"] = time.time()
-            await asyncio.to_thread(
-                _tg_send_sync, ADMIN_ID,
-                "⚠️ Mijoz balans to'ldirmoqchi, lekin avto to'lov ishlamayapti.\n"
-                f"Sabab: {AUTOPAY_STATE['error'] or 'userbot hali ulanmagan'}\n"
-                "Admin panel → 🤖 Avto to'lov bo'limini tekshiring.",
-            )
-        return True
-
+    """Avto rejimda noyob summa beradi. True = ishlandi."""
     if amount != amount.to_integral_value() or amount < AUTOPAY_MIN or amount > AUTOPAY_MAX:
         await update.message.reply_text(
             f"❌ Summa butun son bo'lishi va {AUTOPAY_MIN:,} dan {AUTOPAY_MAX:,} so'mgacha bo'lishi kerak."
@@ -8406,8 +8496,11 @@ async def autopay_start_deposit(update, context, u, amount):
         await update.message.reply_text("❌ Hozir band, birozdan keyin qayta urinib ko'ring.")
         return True
     pid, final = res
-    context.user_data.pop("state", None)
-    context.user_data.pop("deposit_amount", None)
+    context.user_data.update({
+        "state": "waiting_receipt",
+        "deposit_amount": float(final),
+        "auto_payment_id": int(pid),
+    })
     card = get_setting("payment_card", PAYMENT_CARD)
     extra = ""
     if final != base:
@@ -8417,12 +8510,60 @@ async def autopay_start_deposit(update, context, u, amount):
         f"`{card}`\n\n"
         f"💰 O'tkazing: *{final:,} so'm*{extra}\n\n"
         "⚠️ Aynan shu summani o'tkazing (tiyinigacha).\n"
-        f"⏳ Buyurtma {AUTOPAY_TTL_MIN} daqiqa amal qiladi.\n\n"
-        "🤖 To'lov avtomatik qabul qilinadi. Chek yuborish shart emas, "
-        "pul tushishi bilan balansingizga qo'shiladi.",
+        f"⏳ Buyurtma {AUTOPAY_TTL_MIN} daqiqa amal qiladi.\n"
+        "🤖 To'lov avtomatik qabul qilinadi, chek yuborish shart emas.\n"
+        "Avto ishlamasa, 📸 chekni shu yerga yuboring, admin tekshiradi.",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Bekor qilish", callback_data="cancel")]]),
     )
+    return True
+
+
+async def autopay_attach_receipt(update, context, u, auto_pid, photo_id):
+    """Avto buyurtmaga chek biriktiradi. True = ishlandi (eski oqimga o'tmaydi)."""
+    c = conn()
+    try:
+        row = c.execute("SELECT * FROM payments WHERE id=? AND user_id=?", (int(auto_pid), int(u.id))).fetchone()
+        if not row:
+            return False
+        if row["status"] == "approved":
+            context.user_data.clear()
+            await update.message.reply_text("✅ To'lovingiz allaqachon avtomatik qabul qilingan.")
+            return True
+        if row["status"] != "auto_pending":
+            return False
+        cur = c.execute(
+            "UPDATE payments SET photo_id=? WHERE id=? AND status='auto_pending'", (str(photo_id), int(auto_pid))
+        )
+        c.commit()
+        if cur.rowcount != 1:
+            context.user_data.clear()
+            await update.message.reply_text("✅ To'lovingiz allaqachon qabul qilingan.")
+            return True
+    finally:
+        c.close()
+
+    await update.message.reply_text(
+        "✅ Chek adminga yuborildi.\n"
+        "Avto to'lov tushsa, balans darrov qo'shiladi. Aks holda admin tekshiradi."
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Qabul qilish", callback_data=f"payok:{auto_pid}"),
+        InlineKeyboardButton("❌ Rad etish", callback_data=f"payno:{auto_pid}"),
+    ]])
+    await context.bot.send_photo(
+        bot_admin_id(context),
+        photo_id,
+        caption=(
+            f"💳 TO'LOV #{auto_pid} (🤖 avto kutilmoqda)\n\n"
+            f"👤 User ID: {u.id}\n"
+            f"👤 @{u.username or 'username yo‘q'}\n"
+            f"💰 So'ralgan: {float(row['requested_amount']):,.0f} so'm\n"
+            f"🕐 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        ),
+        reply_markup=kb,
+    )
+    context.user_data.clear()
     return True
 
 
