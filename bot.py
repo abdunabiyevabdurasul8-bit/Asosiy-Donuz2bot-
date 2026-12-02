@@ -3602,6 +3602,9 @@ def sync_catalog():
         # Roblox katalogi faqat YuPay'dan olinadi; bu provider uni yozmasin.
         if "roblox" in name.lower() or "roblox" in game_code.lower():
             continue
+        # B2G Gift Cards ro'yxatda kerak emas.
+        if "b2g gift" in name.lower():
+            continue
         # Google Play katalogi faqat YuPay'dan olinadi.
         if "google play" in name.lower() or "googleplay" in game_code.lower().replace("_", "").replace("-", "").replace(" ", ""):
             continue
@@ -4482,6 +4485,7 @@ async def games(update, context):
         SELECT *
         FROM games
         WHERE active=1
+          AND LOWER(name) NOT LIKE '%%b2g gift%%'
         ORDER BY
             CASE
                 WHEN game_id=? THEN 0
@@ -4519,6 +4523,7 @@ async def games(update, context):
                 SELECT *
                 FROM games
                 WHERE active=1
+                  AND LOWER(name) NOT LIKE '%%b2g gift%%'
                 ORDER BY
                     CASE
                         WHEN game_id=? THEN 0
