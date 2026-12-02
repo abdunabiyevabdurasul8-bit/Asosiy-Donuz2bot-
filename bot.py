@@ -213,7 +213,9 @@ PLAYPAY_BASE = os.getenv("PLAYPAY_BASE", "https://playpay.uz/api/v1").rstrip("/"
 ORDER_CHANNEL_ID = os.getenv("ORDER_CHANNEL_ID", "@Donuz_Buyurtmlar").strip() or "@Donuz_Buyurtmlar"
 BAY2GAME_BASE = os.getenv("BAY2GAME_BASE", "https://api.bay2game.xyz/api").rstrip("/")
 # YuPay faqat Roblox katalogi/buyurtmalari uchun ishlatiladi.
-YUPAY_BASE = os.getenv("YUPAY_BASE", "https://api.yupay.uz").rstrip("/")
+_yupay_base_raw = os.getenv("YUPAY_BASE", "https://api.yupay.uz")
+_yupay_base_match = re.search(r"https?://[^\s\"']+", _yupay_base_raw or "")
+YUPAY_BASE = (_yupay_base_match.group(0) if _yupay_base_match else "https://api.yupay.uz").rstrip("/")
 YUPAY_API_KEY = os.getenv("YUPAY_API_KEY", "").strip()  # ypk_... Bearer kaliti
 YUPAY_KEY_ID = os.getenv("YUPAY_KEY_ID", "").strip()    # ypm_... HMAC kalit ID
 YUPAY_SECRET = os.getenv("YUPAY_SECRET", "").strip()    # ypms_... HMAC maxfiy kalit
