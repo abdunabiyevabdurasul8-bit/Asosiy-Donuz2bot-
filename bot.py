@@ -213,9 +213,7 @@ PLAYPAY_BASE = os.getenv("PLAYPAY_BASE", "https://playpay.uz/api/v1").rstrip("/"
 ORDER_CHANNEL_ID = os.getenv("ORDER_CHANNEL_ID", "@Donuz_Buyurtmlar").strip() or "@Donuz_Buyurtmlar"
 BAY2GAME_BASE = os.getenv("BAY2GAME_BASE", "https://api.bay2game.xyz/api").rstrip("/")
 # YuPay faqat Roblox katalogi/buyurtmalari uchun ishlatiladi.
-_yupay_base_raw = os.getenv("YUPAY_BASE", "https://api.yupay.uz")
-_yupay_base_match = re.search(r"https?://[^\s\"']+", _yupay_base_raw or "")
-YUPAY_BASE = (_yupay_base_match.group(0) if _yupay_base_match else "https://api.yupay.uz").rstrip("/")
+YUPAY_BASE = os.getenv("YUPAY_BASE", "https://api.yupay.uz").rstrip("/")
 YUPAY_API_KEY = os.getenv("YUPAY_API_KEY", "").strip()  # ypk_... Bearer kaliti
 YUPAY_KEY_ID = os.getenv("YUPAY_KEY_ID", "").strip()    # ypm_... HMAC kalit ID
 YUPAY_SECRET = os.getenv("YUPAY_SECRET", "").strip()    # ypms_... HMAC maxfiy kalit
@@ -236,7 +234,6 @@ MOBILE_LEGENDS_GAME_ID = 54
 MOBILE_LEGENDS_GLOBAL_GAME_ID = 143
 GRAND_MOBILE_GAME_ID = 999001
 ROBLOX_GAME_ID = 999002
-GOOGLE_PLAY_GAME_ID = 999003
 
 # Grand Mobile — faqat manual buyurtma, narxlar o'zgartirilmaydi
 GRAND_MOBILE_PRICES = {
@@ -1117,7 +1114,6 @@ def init_db():
     )
     set_default("donat_markup_percent", DEFAULT_MARKUP)
     set_default("roblox_markup_percent", DEFAULT_MARKUP)
-    set_default("google_play_markup_percent", DEFAULT_MARKUP)
     set_default("bay2game_usd_uzs", os.getenv("BAY2GAME_USD_UZS", "13000"))
     set_default("stars_markup_percent", TELEGRAM_MARKUP_PERCENT)
     set_default("stars_unit_price_uzs", "0")
@@ -3069,110 +3065,6 @@ def sync_yupay_roblox_catalog():
     return True, f"Roblox katalogi yangilandi: {counts['robux']} ta Robux, {counts['gift_card']} ta Gift Card paketi."
 
 
-def sync_yupay_google_play_catalog():
-    """YuPay katalogidan Google Play (gift card) SKUlarini olib saqlaydi.
-
-    Har bir YuPay mahsuloti (masalan, mamlakat/region) alohida bo'lim bo'ladi,
-    ichida fixed nominal paketlar turadi.
-    """
-    status, response, brands = get_yupay_catalog()
-    if not response.get("ok"):
-        return False, "YuPay katalogini olishda xato: " + str(response.get("error") or status)
-
-    def _norm(value):
-        return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
-
-    def _is_gp(*values):
-        return any("googleplay" in _norm(v) for v in values)
-
-    prepared = []
-    seen = set()
-    for brand in brands:
-        brand_name = str(brand.get("name") or brand.get("slug") or "Google Play").strip()
-        brand_match = _is_gp(brand.get("slug"), brand.get("name"))
-        products = brand.get("products") or []
-        if not isinstance(products, list):
-            continue
-        for product in products:
-            if not isinstance(product, dict):
-                continue
-            if not (brand_match or _is_gp(product.get("slug"), product.get("name"))):
-                continue
-            required_fields = product.get("required_fields") or []
-            if not isinstance(required_fields, list):
-                required_fields = []
-            skus = product.get("skus") or []
-            if not isinstance(skus, list):
-                continue
-            product_name = str(product.get("name") or product.get("slug") or "").strip()
-            if "google" in product_name.lower():
-                section = product_name
-            else:
-                section = (brand_name + " " + product_name).strip() or "Google Play"
-            for sku in skus:
-                if not isinstance(sku, dict):
-                    continue
-                if str(sku.get("kind") or "fixed").lower() != "fixed":
-                    log.warning("YuPay Google Play fixed bo'lmagan SKU o'tkazildi: %s", sku.get("sku_code"))
-                    continue
-                sku_id = str(sku.get("sku_id") or "").strip()
-                if not sku_id or sku_id in seen:
-                    continue
-                try:
-                    usd = Decimal(str(sku.get("price_usd") or "0"))
-                except Exception:
-                    continue
-                if usd <= 0:
-                    continue
-                fallback_rate = get_setting("bay2game_usd_uzs", YUPAY_USD_UZS)
-                api_uzs = usd * Decimal(str(get_setting("yupay_usd_uzs", fallback_rate) or fallback_rate))
-                try:
-                    gp_markup = Decimal(str(get_setting("google_play_markup_percent", DEFAULT_MARKUP)))
-                except Exception:
-                    gp_markup = DEFAULT_MARKUP
-                sale_price = (api_uzs * (Decimal("1") + gp_markup / Decimal("100"))).quantize(Decimal("1"))
-                sku_name = str(sku.get("name") or sku.get("sku_code") or product_name or sku_id)
-                seen.add(sku_id)
-                prepared.append({
-                    "sku_id": sku_id, "section": section, "name": sku_name, "usd": usd,
-                    "api_uzs": api_uzs, "sale_price": sale_price,
-                    "required_fields": required_fields,
-                })
-
-    if not prepared:
-        return False, "YuPay katalogida Google Play uchun sotuvga yaroqli fixed SKU topilmadi. Mavjud katalog o'zgartirilmadi."
-
-    now = datetime.now().isoformat()
-    c = conn()
-    try:
-        c.execute(
-            "INSERT OR REPLACE INTO games(game_id,name,id_label,requires_server,amount_based,active,updated_at,provider_game_code,game_fields_json,provider) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (GOOGLE_PLAY_GAME_ID, "Google Play", "Google Play", 0, 0, 1, now, "google_play", "[]", "yupay")
-        )
-        c.execute("UPDATE products SET active=0 WHERE game_id=? AND provider='yupay'", (GOOGLE_PLAY_GAME_ID,))
-        for item in prepared:
-            paket_id = bay2game_internal_id("yupay:" + item["sku_id"])
-            c.execute(
-                """INSERT OR REPLACE INTO products(
-                    game_id,paket_id,game_name,package_name,price_usd,api_price_uzs,sale_price,active,updated_at,
-                    provider_product_code,provider,provider_group,provider_required_fields_json,provider_sku_kind,provider_price_usd
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (GOOGLE_PLAY_GAME_ID, paket_id, item["section"], item["name"], float(item["usd"]), float(item["api_uzs"]),
-                 float(item["sale_price"]), 1, now, item["sku_id"], "yupay", "gift_card",
-                 json.dumps(item["required_fields"], ensure_ascii=False), "fixed", str(item["usd"]))
-            )
-        c.commit()
-    except Exception:
-        c.rollback()
-        log.exception("YuPay Google Play katalogini DB ga yozishda xato")
-        return False, "Google Play katalogini saqlashda xato."
-    finally:
-        c.close()
-
-    sections = {item["section"] for item in prepared}
-    return True, f"Google Play katalogi yangilandi: {len(prepared)} ta paket, {len(sections)} ta bo'lim."
-
-
 def get_yupay_order(merchant_order_id):
     from urllib.parse import quote
     status, data = yupay_request("GET", "/orders/" + quote(str(merchant_order_id), safe=""))
@@ -3603,12 +3495,6 @@ def sync_catalog():
         ).strip()
         # Roblox katalogi faqat YuPay'dan olinadi; bu provider uni yozmasin.
         if "roblox" in name.lower() or "roblox" in game_code.lower():
-            continue
-        # B2G Gift Cards ro'yxatda kerak emas.
-        if "b2g gift" in name.lower():
-            continue
-        # Google Play katalogi faqat YuPay'dan olinadi.
-        if "google play" in name.lower() or "googleplay" in game_code.lower().replace("_", "").replace("-", "").replace(" ", ""):
             continue
         # API qaytargan o'yinlarni to'liq ko'rsatamiz; nomi PUBG Delay bo'lsa ham yashirmaymiz.
         # Ayrim provayderlar regionni nomda emas, alohida maydonda qaytaradi.
@@ -4059,7 +3945,6 @@ def admin_kb(context=None):
             InlineKeyboardButton("📱 SIM ustama", callback_data="adm_markup_sim")
         ],
         [InlineKeyboardButton("🎮 Roblox ustama (Robux + Gift Card)", callback_data="adm_markup_roblox")],
-        [InlineKeyboardButton("▶️ Google Play ustama", callback_data="adm_markup_google_play")],
         [InlineKeyboardButton("🔗 Referal bonusini sozlash", callback_data="adm_referral_bonus")],
         [
             InlineKeyboardButton("⭐ 1 ta Stars narxi", callback_data="adm_markup_stars"),
@@ -4087,7 +3972,6 @@ def admin_kb(context=None):
         rows.append([InlineKeyboardButton("🤖 Avto to'lov", callback_data="adm_autopay")])
         rows.append([InlineKeyboardButton("🔄 Katalog", callback_data="a_sync")])
         rows.append([InlineKeyboardButton("🎮 Roblox katalogi (YuPay)", callback_data="a_yupay_roblox_sync")])
-        rows.append([InlineKeyboardButton("▶️ Google Play katalogi (YuPay)", callback_data="a_yupay_google_sync")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -4487,7 +4371,6 @@ async def games(update, context):
         SELECT *
         FROM games
         WHERE active=1
-          AND LOWER(name) NOT LIKE '%%b2g gift%%'
         ORDER BY
             CASE
                 WHEN game_id=? THEN 0
@@ -4525,7 +4408,6 @@ async def games(update, context):
                 SELECT *
                 FROM games
                 WHERE active=1
-                  AND LOWER(name) NOT LIKE '%%b2g gift%%'
                 ORDER BY
                     CASE
                         WHEN game_id=? THEN 0
@@ -4621,35 +4503,6 @@ async def roblox_category(update, context, group):
     )
 
 
-async def google_play_category(update, context, key):
-    q = update.callback_query
-    c = conn()
-    rows = c.execute(
-        "SELECT paket_id,game_name,package_name,sale_price FROM products WHERE game_id=? AND provider='yupay' AND active=1",
-        (GOOGLE_PLAY_GAME_ID,)
-    ).fetchall()
-    c.close()
-    rows = [r for r in rows if str(bay2game_internal_id(str(r["game_name"] or "Google Play"))) == str(key)]
-    if not rows:
-        return await q.message.reply_text("❌ Bu bo'limda hozircha paket yo'q. Admin katalogni yangilasin.")
-    title = str(rows[0]["game_name"] or "Google Play")
-    rows = sorted(rows, key=lambda r: (float(r["sale_price"] or 0), str(r["package_name"] or "")))
-    markup = get_child_markup(context)
-    kb = []
-    for row in rows:
-        price = child_price(row["sale_price"], markup)
-        kb.append([InlineKeyboardButton(
-            f"📦 {row['package_name']} — {price:,.0f} so'm",
-            callback_data=f"o:{GOOGLE_PLAY_GAME_ID}:{int(row['paket_id'])}"
-        )])
-    await _b2tg_edit_or_replace(
-        q,
-        f"▶️ {title}\n\nPaketni tanlang:",
-        reply_markup=InlineKeyboardMarkup(kb[:100]),
-        parse_mode=None,
-    )
-
-
 # ============================================================
 # GAME PACKAGES
 # BU YERDA API'DAN OLINMAYDI
@@ -4688,7 +4541,7 @@ async def game(update, context):
 
     # Paketlar lokal DB'da bo'lmasa, aynan tanlangan o'yin paketlarini
     # Bay2Game katalogidan yangilaymiz.
-    if g and not rows and game_id not in (ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID):
+    if g and not rows and game_id != ROBLOX_GAME_ID:
         try:
             data = await asyncio.to_thread(get_packages_api, game_id)
             if data:
@@ -4732,26 +4585,6 @@ async def game(update, context):
         return await _b2tg_edit_or_replace(
             q,
             "🎮 Roblox\n\nBo'limni tanlang:",
-            reply_markup=InlineKeyboardMarkup(kb),
-            parse_mode=None,
-        )
-
-    if game_id == GOOGLE_PLAY_GAME_ID:
-        c = conn()
-        sec_rows = c.execute(
-            "SELECT DISTINCT game_name FROM products WHERE game_id=? AND provider='yupay' AND active=1 ORDER BY game_name",
-            (GOOGLE_PLAY_GAME_ID,)
-        ).fetchall()
-        c.close()
-        names = [str(r["game_name"] or "Google Play") for r in sec_rows]
-        if not names:
-            return await q.message.reply_text("❌ Google Play paketlari hozircha yo'q. Admin katalogni yangilasin.")
-        if len(names) == 1:
-            return await google_play_category(update, context, str(bay2game_internal_id(names[0])))
-        kb = [[InlineKeyboardButton("▶️ " + n, callback_data=f"gpcat:{bay2game_internal_id(n)}")] for n in names[:100]]
-        return await _b2tg_edit_or_replace(
-            q,
-            "▶️ Google Play\n\nBo'limni tanlang:",
             reply_markup=InlineKeyboardMarkup(kb),
             parse_mode=None,
         )
@@ -4916,12 +4749,11 @@ async def offer(update, context):
         except Exception:
             required_fields = []
         required_fields = [x for x in required_fields if isinstance(x, dict) and x.get("required", True)]
-        brand_label = "Roblox" if game_id == ROBLOX_GAME_ID else str(r["game_name"] or "Google Play")
         context.user_data.update({
             "game_id": game_id, "paket_id": paket_id,
             "offer_name": r["package_name"], "game_name": r["game_name"],
             "price": child_price(r["sale_price"], get_child_markup(context)),
-            "id_label": f"{brand_label} ma'lumoti", "requires_server": False,
+            "id_label": "Roblox ma'lumoti", "requires_server": False,
             "provider": "yupay", "yupay_sku_id": str(r["provider_product_code"] or ""),
             "yupay_expected_price": str(r["provider_price_usd"] or r["price_usd"]),
             "yupay_required_fields": required_fields, "yupay_field_index": 0,
@@ -4930,7 +4762,7 @@ async def offer(update, context):
         if required_fields:
             field = required_fields[0]
             await q.message.reply_text(
-                f"🎮 {brand_label} — {r['package_name']}\n💰 Narx: {child_price(r['sale_price'], get_child_markup(context)):,.0f} so'm\n\n"
+                f"🎮 Roblox — {r['package_name']}\n💰 Narx: {child_price(r['sale_price'], get_child_markup(context)):,.0f} so'm\n\n"
                 f"{_yupay_field_label(field)} ni yuboring:\nBekor qilish uchun /cancel"
             )
             return
@@ -5389,7 +5221,7 @@ async def confirm(update, context):
 
     if order_provider == "yupay":
         result_text = (
-            f"✅ Buyurtmangiz qabul qilindi!\n\n📦 {context.user_data.get('offer_name','Paket')}\n"
+            f"✅ Roblox buyurtmangiz qabul qilindi!\n\n📦 {context.user_data.get('offer_name','Paket')}\n"
             f"💰 {price:,.0f} so'm\n🔢 Buyurtma raqami: {playpay_id}\n"
         )
         if delivery_code:
@@ -5420,7 +5252,7 @@ async def confirm(update, context):
             f"🔗 Username: {_channel_username}\n🆔 Telegram ID: {uid}\n"
             f"🎮 Xizmat: {_game_title}\n"
             f"📦 Paket: {context.user_data.get('offer_name', 'Paket')}\n"
-            + (f"🆔 O'yinchi ID: {player_id}\n" if order_provider != "yupay" else "📝 Buyurtma ma'lumotlari qabul qilindi\n")
+            + (f"🆔 O'yinchi ID: {player_id}\n" if order_provider != "yupay" else "📝 Roblox ma'lumotlari qabul qilindi\n")
             + (f"🌐 Server ID: {server_id}\n" if requires_server else "")
             + f"💰 Summa: {price:,.0f} so'm\n🔢 Buyurtma ID: {playpay_id or '-'}\n📊 Holat: {order_status}"
         )
@@ -5466,7 +5298,7 @@ async def confirm(update, context):
             f"🔗 Username: {tg_username}\n"
             f"🆔 Telegram ID: {uid}\n\n"
             f"🎮 O'yin: {game_name}\n"
-            + (f"🆔 O'yinchi ID: {player_id}\n" if order_provider != "yupay" else "📝 Buyurtma ma'lumotlari qabul qilindi\n")
+            + (f"🆔 O'yinchi ID: {player_id}\n" if order_provider != "yupay" else "📝 Roblox ma'lumotlari qabul qilindi\n")
             + (f"🌐 Server ID: {server_id}\n" if requires_server else "")
             + f"{package_icon} Paket: {package_name}\n"
             f"💰 Sotuv narxi: {price:,.0f} so'm\n"
@@ -7191,7 +7023,6 @@ async def admin_markup_start(update, context, kind):
         "stars": ("⭐ Stars", "stars_markup_percent", TELEGRAM_MARKUP_PERCENT),
         "premium": ("💎 Premium", "premium_markup_percent", TELEGRAM_MARKUP_PERCENT),
         "roblox": ("🎮 Roblox (Robux + Gift Card)", "roblox_markup_percent", DEFAULT_MARKUP),
-        "google_play": ("▶️ Google Play", "google_play_markup_percent", DEFAULT_MARKUP),
     }
     label, key, default = labels[kind]
     try:
@@ -7387,7 +7218,7 @@ async def admin_text_handler(update, context):
     # ========================================================
     # ALOHIDA USTAMALAR
     # ========================================================
-    if state in ("markup_donat", "markup_sim", "markup_stars", "markup_premium", "markup_roblox", "markup_google_play"):
+    if state in ("markup_donat", "markup_sim", "markup_stars", "markup_premium", "markup_roblox"):
         try:
             percent = Decimal(text.replace(",", ".").replace("%", "").strip())
         except Exception:
@@ -7397,27 +7228,26 @@ async def admin_text_handler(update, context):
             await update.message.reply_text("❌ Foiz 0 dan 1000 gacha bo'lishi kerak.")
             return True
         kind = state.replace("markup_", "")
-        keys = {"donat":"donat_markup_percent", "sim":"sim_markup_percent", "stars":"stars_markup_percent", "premium":"premium_markup_percent", "roblox":"roblox_markup_percent", "google_play":"google_play_markup_percent"}
-        labels = {"donat":"🎮 Donat", "sim":"📱 SIM / Virtual raqam", "stars":"⭐ Stars", "premium":"💎 Premium", "roblox":"🎮 Roblox (Robux + Gift Card)", "google_play":"▶️ Google Play"}
+        keys = {"donat":"donat_markup_percent", "sim":"sim_markup_percent", "stars":"stars_markup_percent", "premium":"premium_markup_percent", "roblox":"roblox_markup_percent"}
+        labels = {"donat":"🎮 Donat", "sim":"📱 SIM / Virtual raqam", "stars":"⭐ Stars", "premium":"💎 Premium", "roblox":"🎮 Roblox (Robux + Gift Card)"}
         set_setting(keys[kind], str(percent))
         donat_changed = 0
         if kind == "donat":
             # Ustama qo'yilishi bilan mavjud donat paketlari yangi narxda ko'rinsin.
             donat_changed = await asyncio.to_thread(recalc_donat_prices, percent)
-        if kind in ("roblox", "google_play"):
-            target_game_id = ROBLOX_GAME_ID if kind == "roblox" else GOOGLE_PLAY_GAME_ID
-            # Saqlangan YuPay paketlari (Roblox / Google Play) narxini darhol qayta hisoblaymiz.
+        if kind == "roblox":
+            # Saqlangan Roblox Robux va Gift Card narxlarini ham darhol qayta hisoblaymiz.
             c = conn()
             rows = c.execute(
                 "SELECT paket_id, api_price_uzs FROM products WHERE game_id=? AND provider='yupay'",
-                (target_game_id,)
+                (ROBLOX_GAME_ID,)
             ).fetchall()
             for row in rows:
                 base = Decimal(str(row["api_price_uzs"] or 0))
                 new_price = (base * (Decimal("1") + percent / Decimal("100"))).quantize(Decimal("1"))
                 c.execute(
                     "UPDATE products SET sale_price=? WHERE game_id=? AND paket_id=? AND provider='yupay'",
-                    (float(new_price), target_game_id, row["paket_id"])
+                    (float(new_price), ROBLOX_GAME_ID, row["paket_id"])
                 )
             c.commit()
             c.close()
@@ -8099,7 +7929,7 @@ async def check_orders(context):
                             r["provider_order_id"] or r["playpay_order_id"],
                             int(r["user_id"]),
                             Decimal(str(r["sale_price"] or 0)),
-                            f"Buyurtma #{r['id']} to'liq qaytarildi"
+                            f"Roblox buyurtma #{r['id']} to'liq qaytarildi"
                         )
                         new_status = "failed" if refund_ok else "processing"
                     else:
@@ -8111,12 +7941,12 @@ async def check_orders(context):
                     c.commit(); c.close()
                     if new_status == "success":
                         code = str(data.get("delivery_code") or "")
-                        msg = f"✅ Buyurtma #{r['id']} yetkazildi."
+                        msg = f"✅ Roblox buyurtma #{r['id']} yetkazildi."
                         if code:
                             msg += f"\n\n🎁 Gift Card kodi:\n<code>{html.escape(code)}</code>"
                         await context.bot.send_message(r["user_id"], msg, parse_mode="HTML")
                     elif new_status == "failed":
-                        await context.bot.send_message(r["user_id"], f"❌ Buyurtma #{r['id']} bajarilmadi. To'lov balansingizga qaytarildi.")
+                        await context.bot.send_message(r["user_id"], f"❌ Roblox buyurtma #{r['id']} bajarilmadi. To'lov balansingizga qaytarildi.")
                 continue
 
             status, data = await asyncio.to_thread(
@@ -8826,7 +8656,7 @@ async def admin_callback(update, context):
 
     d = q.data
 
-    platform_only_callbacks = {"adm_bay2game_rate", "adm_playpay_balance", "a_sync", "a_yupay_roblox_sync", "a_yupay_google_sync"}
+    platform_only_callbacks = {"adm_bay2game_rate", "adm_playpay_balance", "a_sync", "a_yupay_roblox_sync"}
     if d in platform_only_callbacks and (is_child_bot(context) or q.from_user.id != ADMIN_ID):
         await q.answer("Xatolik", show_alert=True)
         return
@@ -8976,8 +8806,6 @@ async def admin_callback(update, context):
 
     elif d == "adm_markup_roblox":
         await admin_markup_start(update, context, "roblox")
-    elif d == "adm_markup_google_play":
-        await admin_markup_start(update, context, "google_play")
 
     elif d == "adm_stars_unit_price":
         if q.from_user.id != bot_admin_id(context):
@@ -9060,16 +8888,6 @@ async def admin_callback(update, context):
         except Exception:
             await q.message.reply_text(final_text, reply_markup=admin_kb(context))
 
-    elif d == "a_yupay_google_sync":
-        await q.message.reply_text("▶️ Google Play katalogi yangilanmoqda...")
-        ok, result = await asyncio.to_thread(sync_yupay_google_play_catalog)
-        if ok:
-            sync_all_child_catalogs()
-        await q.message.reply_text(
-            f"{'✅' if ok else '❌'} {result}",
-            reply_markup=admin_kb(context)
-        )
-
     elif d == "a_yupay_roblox_sync":
         await q.message.reply_text("🎮 Roblox katalogi yangilanmoqda...")
         ok, result = await asyncio.to_thread(sync_yupay_roblox_catalog)
@@ -9119,8 +8937,6 @@ async def callback_router(update, context):
 
     if d.startswith("rbcat:"):
         return await roblox_category(update, context, d.split(":", 1)[1])
-    if d.startswith("gpcat:"):
-        return await google_play_category(update, context, d.split(":", 1)[1])
 
     # Telegram Stars / Premium — faqat ikkita aniq xizmat tanlovi.
     if d == "telegram_services":
@@ -9303,7 +9119,7 @@ async def callback_router(update, context):
         elif (
             d.startswith("adm_")
             or
-            d in ("a_sync", "a_yupay_roblox_sync", "a_yupay_google_sync")
+            d in ("a_sync", "a_yupay_roblox_sync")
         ):
 
             await admin_callback(
