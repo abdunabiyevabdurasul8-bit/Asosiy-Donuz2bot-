@@ -3181,9 +3181,19 @@ def get_yupay_order(merchant_order_id):
     order = data.get("order") if isinstance(data.get("order"), dict) else data
     delivery = order.get("delivery") if isinstance(order.get("delivery"), dict) else {}
     artifact = delivery.get("artifact") if isinstance(delivery.get("artifact"), dict) else {}
-    code = artifact.get("code")
+    code = ""
+    for src_obj in (artifact, delivery):
+        for k in ("code", "redeem_code", "pin", "key", "voucher"):
+            if src_obj.get(k):
+                code = str(src_obj[k])
+                break
+        if code:
+            break
     if not code and isinstance(artifact.get("codes"), list):
-        code = "\n".join(str(x) for x in artifact["codes"])
+        code = "\n".join(
+            str(x.get("code") or x.get("pin") or "") if isinstance(x, dict) else str(x)
+            for x in artifact["codes"]
+        ).strip()
     return status, {
         "ok": True,
         "order": order,
@@ -3240,6 +3250,24 @@ def _yupay_field_label(field):
         return label
     defaults = {"player_id": "Roblox ID", "user_id": "Roblox ID", "username": "Roblox username", "email": "Email"}
     return defaults.get(key.lower(), key.replace("_", " ").title())
+
+
+REDEEM_URLS = {
+    ROBLOX_GAME_ID: ("Roblox", "https://www.roblox.com/redeem"),
+    GOOGLE_PLAY_GAME_ID: ("Google Play", "https://play.google.com/redeem"),
+}
+
+EMAIL_KEYS = ("email", "recipient_email", "customer_email")
+
+
+def gift_card_text(code, game_id):
+    lines = [x.strip() for x in str(code).splitlines() if x.strip()]
+    codes = "\n".join(f"<code>{html.escape(x)}</code>" for x in lines)
+    text = f"🎁 Gift Card kodi:\n{codes}"
+    info = REDEEM_URLS.get(int(game_id or 0))
+    if info:
+        text += f"\n\n🔗 Kodni {info[0]} saytida faollashtiring:\n{info[1]}"
+    return text
 
 
 # ============================================================
@@ -5314,7 +5342,8 @@ async def confirm(update, context):
     delivery_code = str(data.get("delivery_code") or "")
     if order_provider == "yupay":
         if order_status in ("delivered", "success", "completed", "complete"):
-            if str(product_row["provider_group"] or "") == "gift_card" and not delivery_code:
+            has_email = any(k in fulfillment_data for k in EMAIL_KEYS)
+            if str(product_row["provider_group"] or "") == "gift_card" and not delivery_code and not has_email:
                 order_status = "processing"
             else:
                 order_status = "success"
@@ -5393,7 +5422,10 @@ async def confirm(update, context):
             f"💰 {price:,.0f} so'm\n🔢 Buyurtma raqami: {playpay_id}\n"
         )
         if delivery_code:
-            result_text += f"\n🎁 Gift Card kodi:\n<code>{html.escape(delivery_code)}</code>\n"
+            result_text += "\n" + gift_card_text(delivery_code, game_id) + "\n"
+        elif order_status == "success" and any(k in fulfillment_data for k in EMAIL_KEYS):
+            mail = next(fulfillment_data[k] for k in EMAIL_KEYS if k in fulfillment_data)
+            result_text += f"\n📧 Kod emailingizga yuborildi: {html.escape(str(mail))}\n"
         else:
             result_text += "\n⏳ Yetkazish jarayonda. Tayyor bo'lganda bot xabar beradi.\n"
         await q.message.reply_text(result_text, parse_mode="HTML", reply_markup=main_menu())
@@ -8087,7 +8119,15 @@ async def check_orders(context):
                     continue
                 order = data.get("order", {})
                 raw_status = str(order.get("status", r["status"]) or r["status"]).lower()
-                new_status = "success" if raw_status == "delivered" and (str(r["service_type"] or "") != "gift_card" or bool(data.get("delivery_code"))) else "processing"
+                try:
+                    saved_fields = json.loads(r["fields_json"] or "{}")
+                except Exception:
+                    saved_fields = {}
+                email_sent = any(k in saved_fields for k in EMAIL_KEYS)
+                is_gift = str(r["service_type"] or "") == "gift_card"
+                new_status = "success" if raw_status in ("delivered", "success", "completed", "complete") and (
+                    not is_gift or bool(data.get("delivery_code")) or email_sent
+                ) else "processing"
                 if raw_status == "failed":
                     try:
                         refunded = Decimal(str(order.get("refunded_usd") or "0"))
@@ -8113,7 +8153,10 @@ async def check_orders(context):
                         code = str(data.get("delivery_code") or "")
                         msg = f"✅ Buyurtma #{r['id']} yetkazildi."
                         if code:
-                            msg += f"\n\n🎁 Gift Card kodi:\n<code>{html.escape(code)}</code>"
+                            msg += "\n\n" + gift_card_text(code, r["game_id"])
+                        elif email_sent:
+                            mail = next(saved_fields[k] for k in EMAIL_KEYS if k in saved_fields)
+                            msg += f"\n\n📧 Kod emailingizga yuborildi: {html.escape(str(mail))}"
                         await context.bot.send_message(r["user_id"], msg, parse_mode="HTML")
                     elif new_status == "failed":
                         await context.bot.send_message(r["user_id"], f"❌ Buyurtma #{r['id']} bajarilmadi. To'lov balansingizga qaytarildi.")
