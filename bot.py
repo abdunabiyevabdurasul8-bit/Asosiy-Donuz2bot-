@@ -1494,40 +1494,6 @@ async def validate_bot_token(token):
     return data["result"]
 
 
-async def create_child_bot(owner_id, owner_username, token):
-    me = await validate_bot_token(token)
-    bot_id = int(me["id"])
-    if bot_id == MAIN_BOT_ID:
-        raise RuntimeError("Bu asosiy bot tokeni.")
-    old = child_bot_row(bot_id)
-    if old:
-        if int(old["owner_user_id"]) != int(owner_id):
-            raise RuntimeError("Bu bot boshqa foydalanuvchiga tegishli.")
-        # existing bot: update owner username and token
-        token_enc = encrypt_token(token)
-        c = main_conn()
-        c.execute("UPDATE child_bots SET bot_username=?, bot_name=?, owner_username=?, token_enc=? WHERE bot_id=?", (me.get("username", ""), me.get("first_name", ""), owner_username or "", token_enc, bot_id))
-        c.commit(); c.close()
-        await start_child_bot(bot_id)
-        return me, False
-
-    now = datetime.now()
-    # Eski DB ustunlari saqlanadi, lekin ular endi hech qanday cheklov bermaydi.
-    trial = now
-    grace = now
-    db_path = str(CHILD_DIR / f"{bot_id}.db")
-    CURRENT_DB.set(db_path)
-    init_db(); ensure_external_schema()
-    CURRENT_DB.set(MAIN_DB)
-    # copy current catalog/settings into child DB
-    copy_catalog_to_child(db_path)
-    c = main_conn()
-    c.execute("""INSERT INTO child_bots(bot_id,bot_username,bot_name,owner_user_id,owner_username,token_enc,db_path,created_at,trial_until,subscription_until,grace_until,status,markup_uzs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)""", (bot_id, me.get("username", ""), me.get("first_name", ""), int(owner_id), owner_username or "", encrypt_token(token), db_path, now.isoformat(), trial.isoformat(), "", grace.isoformat(), "active"))
-    c.commit(); c.close()
-    await start_child_bot(bot_id)
-    return me, True
-
-
 def copy_catalog_to_child(db_path):
     src = main_conn()
     games_rows = src.execute("SELECT * FROM games").fetchall()
@@ -1662,7 +1628,6 @@ def build_application(token, child=False):
     if app.job_queue:
         app.job_queue.run_repeating(check_orders, interval=15, first=10)
         if not child:
-            app.job_queue.run_repeating(manage_child_bots, interval=60, first=5)
             app.job_queue.run_repeating(autopay_expire_job, interval=60, first=20)
     return app
 
@@ -1670,77 +1635,6 @@ def build_application(token, child=False):
 async def child_platform_access(update, context):
     # Platforma cheklovi yo'q.
     return True
-
-
-async def add_bot_start(update, context):
-    q=update.callback_query
-    context.user_data["state"]="add_bot_token"
-    await q.message.reply_text("🤖 Yangi bot qo'shish\n\nBotFather bergan tokenni yuboring.\n\n🔐 Token boshqa foydalanuvchilarga ko'rsatilmaydi.")
-
-
-async def bot_list(update, context):
-    q=update.callback_query
-    c=main_conn(); rows=c.execute("SELECT * FROM child_bots WHERE owner_user_id=? ORDER BY created_at DESC",(q.from_user.id,)).fetchall(); c.close()
-    if not rows:
-        return await q.message.reply_text("🤖 Sizda hali qo'shilgan bot yo'q.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ Bot qo'shish",callback_data="bot_add")]]))
-    kb=[[InlineKeyboardButton(f"@{r['bot_username'] or r['bot_id']} — {child_status(r)}",callback_data=f"bot_manage_{r['bot_id']}")] for r in rows]
-    await q.message.reply_text("🤖 Botlaringiz:",reply_markup=InlineKeyboardMarkup(kb))
-
-
-async def bot_manage(update, context, bot_id):
-    q=update.callback_query; r=child_bot_row(bot_id)
-    if not r or int(r["owner_user_id"])!=q.from_user.id: return await q.message.reply_text("❌ Bu bot sizniki emas.")
-    orders,turn=child_turnover(bot_id); st=child_status(r)
-    text=(f"🤖 <b>@{r['bot_username'] or bot_id}</b>\n\n🆔 Bot ID: <code>{bot_id}</code>\n👤 Egasi ID: <code>{r['owner_user_id']}</code>\n📅 Qo'shilgan: {format_dt(r['created_at'])}\n💰 Aylanma: {turn:,.0f} so'm\n📦 Buyurtmalar: {orders}\n🟢 Holati: ♾️ Doimiy faol\n💵 Ustama: {r['markup_uzs']:,.0f} so'm")
-    kb=[[InlineKeyboardButton("⚙️ Botlar sozlamalari",callback_data=f"bot_settings_{bot_id}")],[InlineKeyboardButton("▶️ Ishga tushirish",callback_data=f"bot_start_{bot_id}"),InlineKeyboardButton("⛔ To'xtatish",callback_data=f"bot_stop_{bot_id}")],[InlineKeyboardButton("🔙 Orqaga",callback_data="bot_list")]]
-    await q.message.reply_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
-
-
-async def bot_settings(update, context, bot_id):
-    q=update.callback_query; r=child_bot_row(bot_id)
-    if not r or int(r["owner_user_id"])!=q.from_user.id: return await q.message.reply_text("❌ Bu bot sizniki emas.")
-    context.user_data["settings_bot_id"]=bot_id
-    kb=[[InlineKeyboardButton("💰 Ustama UZS",callback_data=f"bot_markup_{bot_id}")],[InlineKeyboardButton("▶️ Botni ishga tushirish",callback_data=f"bot_start_{bot_id}")],[InlineKeyboardButton("⛔ Botni to'xtatish",callback_data=f"bot_stop_{bot_id}")],[InlineKeyboardButton("🔙 Orqaga",callback_data=f"bot_manage_{bot_id}")]]
-    await q.message.reply_text(f"⚙️ @{r['bot_username'] or bot_id} sozlamalari\n\n💰 Hozirgi ustama: {r['markup_uzs']:,.0f} so'm",reply_markup=InlineKeyboardMarkup(kb))
-
-
-async def bot_markup_start(update, context, bot_id):
-    q=update.callback_query; r=child_bot_row(bot_id)
-    if not r or int(r["owner_user_id"])!=q.from_user.id: return
-    context.user_data["state"]="bot_markup"; context.user_data["settings_bot_id"]=bot_id
-    await q.message.reply_text("💰 Ustama miqdorini UZSda yuboring.\nMasalan: 3000")
-
-
-async def bot_start_manual(update, context, bot_id):
-    q=update.callback_query; r=child_bot_row(bot_id)
-    if not r or int(r["owner_user_id"])!=q.from_user.id: return
-    await start_child_bot(int(bot_id)); await q.message.reply_text("▶️ Bot ishga tushirildi.")
-
-
-async def bot_stop_manual(update, context, bot_id):
-    q=update.callback_query; r=child_bot_row(bot_id)
-    if not r or int(r["owner_user_id"])!=q.from_user.id: return
-    await stop_child_bot(int(bot_id)); await q.message.reply_text("⛔ Bot to'xtatildi.")
-
-
-async def admin_bots(update, context):
-    q=update.callback_query
-    if q.from_user.id != ADMIN_ID or is_child_bot(context): return
-    c=main_conn(); rows=c.execute("SELECT * FROM child_bots ORDER BY created_at DESC LIMIT 100").fetchall(); c.close()
-    if not rows: return await q.message.reply_text("🤖 Hali mijoz botlari yo'q.")
-    kb=[[InlineKeyboardButton(f"@{r['bot_username'] or r['bot_id']} | {child_status(r)}",callback_data=f"adm_bot_{r['bot_id']}")] for r in rows]
-    await q.message.reply_text("🤖 Barcha mijoz botlari:",reply_markup=InlineKeyboardMarkup(kb))
-
-
-async def admin_bot_detail(update, context, bot_id):
-    q=update.callback_query
-    if q.from_user.id != ADMIN_ID or is_child_bot(context): return
-    r=child_bot_row(bot_id)
-    if not r: return await q.message.reply_text("❌ Bot topilmadi.")
-    orders,turn=child_turnover(bot_id)
-    text=(f"🤖 <b>@{r['bot_username'] or bot_id}</b>\n\n🆔 Bot ID: <code>{bot_id}</code>\n👤 Egasi: @{r['owner_username'] or 'username'}\n👤 Owner ID: <code>{r['owner_user_id']}</code>\n📅 Qo'shilgan: {format_dt(r['created_at'])}\n💰 Aylanma: {turn:,.0f} so'm\n📦 Buyurtmalar: {orders}\n🟢 Holati: ♾️ Doimiy faol")
-    kb=[[InlineKeyboardButton("▶️ Ishga tushirish",callback_data=f"adm_bot_start_{bot_id}"),InlineKeyboardButton("⛔ To'xtatish",callback_data=f"adm_bot_stop_{bot_id}")],[InlineKeyboardButton("🔙 Orqaga",callback_data="adm_bots")]]
-    await q.message.reply_text(text,parse_mode="HTML",reply_markup=InlineKeyboardMarkup(kb))
 
 
 # ============================================================
@@ -3181,19 +3075,9 @@ def get_yupay_order(merchant_order_id):
     order = data.get("order") if isinstance(data.get("order"), dict) else data
     delivery = order.get("delivery") if isinstance(order.get("delivery"), dict) else {}
     artifact = delivery.get("artifact") if isinstance(delivery.get("artifact"), dict) else {}
-    code = ""
-    for src_obj in (artifact, delivery):
-        for k in ("code", "redeem_code", "pin", "key", "voucher"):
-            if src_obj.get(k):
-                code = str(src_obj[k])
-                break
-        if code:
-            break
+    code = artifact.get("code")
     if not code and isinstance(artifact.get("codes"), list):
-        code = "\n".join(
-            str(x.get("code") or x.get("pin") or "") if isinstance(x, dict) else str(x)
-            for x in artifact["codes"]
-        ).strip()
+        code = "\n".join(str(x) for x in artifact["codes"])
     return status, {
         "ok": True,
         "order": order,
@@ -3250,24 +3134,6 @@ def _yupay_field_label(field):
         return label
     defaults = {"player_id": "Roblox ID", "user_id": "Roblox ID", "username": "Roblox username", "email": "Email"}
     return defaults.get(key.lower(), key.replace("_", " ").title())
-
-
-REDEEM_URLS = {
-    ROBLOX_GAME_ID: ("Roblox", "https://www.roblox.com/redeem"),
-    GOOGLE_PLAY_GAME_ID: ("Google Play", "https://play.google.com/redeem"),
-}
-
-EMAIL_KEYS = ("email", "recipient_email", "customer_email")
-
-
-def gift_card_text(code, game_id):
-    lines = [x.strip() for x in str(code).splitlines() if x.strip()]
-    codes = "\n".join(f"<code>{html.escape(x)}</code>" for x in lines)
-    text = f"🎁 Gift Card kodi:\n{codes}"
-    info = REDEEM_URLS.get(int(game_id or 0))
-    if info:
-        text += f"\n\n🔗 Kodni {info[0]} saytida faollashtiring:\n{info[1]}"
-    return text
 
 
 # ============================================================
@@ -4039,7 +3905,6 @@ def main_menu():
         [InlineKeyboardButton("⭐ Stars / 💎 Premium", callback_data="telegram_services")],
         # Virtual raqam orqali SMS tasdiqlashni chetlab o'tishga yordam beradigan
         # xarid oqimi menyuda ko'rsatilmaydi.
-        [InlineKeyboardButton("⚙️ Botlar sozlamalari", callback_data="bot_list")],
         [InlineKeyboardButton("💳 Balans to'ldirish", callback_data="deposit")],
         [InlineKeyboardButton("💸 Pul o'tkazish", callback_data="transfer_start")],
         [InlineKeyboardButton("💸 Balans yechish", callback_data="withdraw")],
@@ -4107,9 +3972,6 @@ def admin_kb(context=None):
             )
         ],
         [InlineKeyboardButton("📢 Post", callback_data="adm_post")],
-        [
-            InlineKeyboardButton("🤖 Bot boshqarish", callback_data="adm_bots"),
-        ],
     ]
     if show_platform_controls:
         rows.append([InlineKeyboardButton("🤖 Avto to'lov", callback_data="adm_autopay")])
@@ -4515,7 +4377,7 @@ async def games(update, context):
         SELECT *
         FROM games
         WHERE active=1
-          AND LOWER(name) NOT LIKE '%%b2g gift%%'
+          AND LOWER(name) LIKE '%%pubg%%'
         ORDER BY
             CASE
                 WHEN game_id=? THEN 0
@@ -4553,7 +4415,7 @@ async def games(update, context):
                 SELECT *
                 FROM games
                 WHERE active=1
-                  AND LOWER(name) NOT LIKE '%%b2g gift%%'
+                  AND LOWER(name) LIKE '%%pubg%%'
                 ORDER BY
                     CASE
                         WHEN game_id=? THEN 0
@@ -5342,8 +5204,7 @@ async def confirm(update, context):
     delivery_code = str(data.get("delivery_code") or "")
     if order_provider == "yupay":
         if order_status in ("delivered", "success", "completed", "complete"):
-            has_email = any(k in fulfillment_data for k in EMAIL_KEYS)
-            if str(product_row["provider_group"] or "") == "gift_card" and not delivery_code and not has_email:
+            if str(product_row["provider_group"] or "") == "gift_card" and not delivery_code:
                 order_status = "processing"
             else:
                 order_status = "success"
@@ -5422,10 +5283,7 @@ async def confirm(update, context):
             f"💰 {price:,.0f} so'm\n🔢 Buyurtma raqami: {playpay_id}\n"
         )
         if delivery_code:
-            result_text += "\n" + gift_card_text(delivery_code, game_id) + "\n"
-        elif order_status == "success" and any(k in fulfillment_data for k in EMAIL_KEYS):
-            mail = next(fulfillment_data[k] for k in EMAIL_KEYS if k in fulfillment_data)
-            result_text += f"\n📧 Kod emailingizga yuborildi: {html.escape(str(mail))}\n"
+            result_text += f"\n🎁 Gift Card kodi:\n<code>{html.escape(delivery_code)}</code>\n"
         else:
             result_text += "\n⏳ Yetkazish jarayonda. Tayyor bo'lganda bot xabar beradi.\n"
         await q.message.reply_text(result_text, parse_mode="HTML", reply_markup=main_menu())
@@ -5782,40 +5640,6 @@ async def text_handler(update, context):
         if not edited:
             await update.effective_chat.send_message(confirm_text, reply_markup=markup)
         return
-
-    # ========================================================
-    # BOT TOKEN QO'SHISH
-    # ========================================================
-    if state == "add_bot_token":
-        try:
-            me, created = await create_child_bot(u.id, u.username or "", text)
-            context.user_data.clear()
-            status = child_bot_row(me["id"])
-            bot_action = "✅ Bot qo'shildi!" if created else "✅ Bot yangilandi!"
-            await update.message.reply_text(
-                f"{bot_action}\n\n"
-                f"🤖 @{me.get('username','')}\n"
-                f"🆔 Bot ID: {me['id']}\n"
-                "♾️ Obunasiz — doimiy ishlaydi.",
-                reply_markup=main_menu()
-            )
-        except Exception as e:
-            await update.message.reply_text(f"❌ Bot qo'shib bo'lmadi:\n{e}")
-        return
-
-    if state == "bot_markup":
-        try:
-            amount=Decimal(text.replace(" ","").replace(",",""))
-            if amount < 0: raise ValueError
-            bot_id=int(context.user_data.get("settings_bot_id"))
-        except Exception:
-            await update.message.reply_text("❌ UZS summani to'g'ri yuboring. Masalan: 3000")
-            return
-        c=main_conn(); c.execute("UPDATE child_bots SET markup_uzs=? WHERE bot_id=? AND owner_user_id=?",(float(amount),bot_id,u.id)); c.commit(); c.close()
-        context.user_data.clear()
-        await update.message.reply_text(f"✅ Ustama saqlandi: {amount:,.0f} so'm",reply_markup=main_menu())
-        return
-
 
     # ========================================================
     # DEPOSIT
@@ -8119,15 +7943,7 @@ async def check_orders(context):
                     continue
                 order = data.get("order", {})
                 raw_status = str(order.get("status", r["status"]) or r["status"]).lower()
-                try:
-                    saved_fields = json.loads(r["fields_json"] or "{}")
-                except Exception:
-                    saved_fields = {}
-                email_sent = any(k in saved_fields for k in EMAIL_KEYS)
-                is_gift = str(r["service_type"] or "") == "gift_card"
-                new_status = "success" if raw_status in ("delivered", "success", "completed", "complete") and (
-                    not is_gift or bool(data.get("delivery_code")) or email_sent
-                ) else "processing"
+                new_status = "success" if raw_status == "delivered" and (str(r["service_type"] or "") != "gift_card" or bool(data.get("delivery_code"))) else "processing"
                 if raw_status == "failed":
                     try:
                         refunded = Decimal(str(order.get("refunded_usd") or "0"))
@@ -8153,10 +7969,7 @@ async def check_orders(context):
                         code = str(data.get("delivery_code") or "")
                         msg = f"✅ Buyurtma #{r['id']} yetkazildi."
                         if code:
-                            msg += "\n\n" + gift_card_text(code, r["game_id"])
-                        elif email_sent:
-                            mail = next(saved_fields[k] for k in EMAIL_KEYS if k in saved_fields)
-                            msg += f"\n\n📧 Kod emailingizga yuborildi: {html.escape(str(mail))}"
+                            msg += f"\n\n🎁 Gift Card kodi:\n<code>{html.escape(code)}</code>"
                         await context.bot.send_message(r["user_id"], msg, parse_mode="HTML")
                     elif new_status == "failed":
                         await context.bot.send_message(r["user_id"], f"❌ Buyurtma #{r['id']} bajarilmadi. To'lov balansingizga qaytarildi.")
@@ -9185,41 +8998,6 @@ async def callback_router(update, context):
         return await bay2game_telegram_package(update, context, int(parts[2]), int(parts[3]))
     if d == "b2tg_confirm":
         return await bay2game_telegram_confirm(update, context)
-    if d == "bot_add":
-        return await add_bot_start(update, context)
-    if d == "bot_list":
-        return await bot_list(update, context)
-    if d.startswith("bot_manage_"):
-        return await bot_manage(update, context, int(d.split("_")[-1]))
-    if d.startswith("bot_settings_"):
-        return await bot_settings(update, context, int(d.split("_")[-1]))
-    if d.startswith("bot_markup_"):
-        return await bot_markup_start(update, context, int(d.split("_")[-1]))
-    if d.startswith("bot_start_"):
-        return await bot_start_manual(update, context, int(d.split("_")[-1]))
-    if d.startswith("bot_stop_"):
-        return await bot_stop_manual(update, context, int(d.split("_")[-1]))
-    if d == "adm_bots":
-        return await admin_bots(update, context)
-    if d.startswith("adm_bot_") and d.count("_")==2:
-        return await admin_bot_detail(update, context, int(d.split("_")[-1]))
-    if d.startswith("adm_bot_start_"):
-        bot_id=int(d.split("_")[-1]); r=child_bot_row(bot_id)
-        if q.from_user.id==ADMIN_ID and r: await start_child_bot(bot_id)
-        return await q.message.reply_text("▶️ Bot ishga tushirildi.")
-    if d.startswith("adm_bot_stop_"):
-        bot_id=int(d.split("_")[-1])
-        if q.from_user.id==ADMIN_ID: await stop_child_bot(bot_id)
-        return await q.message.reply_text("⛔ Bot to'xtatildi.")
-    if d == "child_markup":
-        r=child_bot_row(context.bot.id); context.user_data["state"]="bot_markup"; context.user_data["settings_bot_id"]=context.bot.id
-        return await q.message.reply_text(f"💰 Hozirgi ustama: {r['markup_uzs']:,.0f} so'm\nYangi UZS summani yuboring:") if r else None
-    if d == "child_settings":
-        r=child_bot_row(context.bot.id)
-        return await q.message.reply_text(f"⚙️ Bot sozlamalari\n\n💰 Ustama: {r['markup_uzs']:,.0f} so'm") if r else None
-    if d == "child_stats":
-        orders,turn=child_turnover(context.bot.id)
-        return await q.message.reply_text(f"📊 Statistika\n\n📦 Buyurtmalar: {orders}\n💰 Aylanma: {turn:,.0f} so'm")
     if d == "grand_mobile":
         return await grand_mobile(update, context)
     if d.startswith("grand:"):
