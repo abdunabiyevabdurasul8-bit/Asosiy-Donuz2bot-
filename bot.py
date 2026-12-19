@@ -4385,6 +4385,7 @@ async def games(update, context):
         WHERE active=1
           AND LOWER(name) NOT LIKE '%%b2g gift%%'
         ORDER BY
+            CASE WHEN LOWER(name) LIKE '%%pubg%%' THEN 0 ELSE 1 END,
             CASE
                 WHEN game_id=? THEN 0
                 WHEN game_id=? THEN 1
@@ -4423,6 +4424,7 @@ async def games(update, context):
                 WHERE active=1
                   AND LOWER(name) NOT LIKE '%%b2g gift%%'
                 ORDER BY
+                    CASE WHEN LOWER(name) LIKE '%%pubg%%' THEN 0 ELSE 1 END,
                     CASE
                         WHEN game_id=? THEN 0
                         WHEN game_id=? THEN 1
