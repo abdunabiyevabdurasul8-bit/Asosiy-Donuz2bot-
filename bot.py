@@ -3384,24 +3384,15 @@ def save_package(
 # ============================================================
 
 def ensure_pubg():
-
+    """PUBG Mobile (game_code=pubgm) doim bazada va faol bo'lsin."""
     c = conn()
-
     row = c.execute(
-        """
-        SELECT game_id
-        FROM games
-        WHERE game_id=?
-        """,
-        (
-            PUBG_GAME_ID,
-        )
+        "SELECT game_id FROM games WHERE game_id=?",
+        (PUBG_GAME_ID,)
     ).fetchone()
-
     c.close()
 
     if not row:
-
         save_game({
             "game_id": PUBG_GAME_ID,
             "name": "PUBG Mobile",
@@ -3409,6 +3400,16 @@ def ensure_pubg():
             "requires_server": False,
             "amount_based": False
         })
+
+    c = conn()
+    try:
+        c.execute(
+            "UPDATE games SET name=?, provider_game_code=?, active=1 WHERE game_id=?",
+            ("PUBG Mobile", "pubgm", PUBG_GAME_ID)
+        )
+        c.commit()
+    finally:
+        c.close()
 
 
 # ============================================================
@@ -3475,6 +3476,17 @@ def sync_catalog():
             "ichidagi BAY2GAME_API_KEY qiymatini tekshiring. Saqlangan katalog o'zgartirilmadi."
         )
 
+    # PUBG faqat game_code=pubgm bilan olinadi; Midasbuy yozuvlari tashlab yuboriladi.
+    categories = [
+        cat for cat in categories
+        if not (isinstance(cat, dict) and "midasbuy" in re.sub(r"[^a-z0-9]", "", json.dumps(cat, ensure_ascii=False).lower()[:300]))
+    ]
+    if not any(
+        isinstance(cat, dict) and str(cat.get("game_code") or cat.get("gameCode") or cat.get("code") or cat.get("slug") or cat.get("id") or "").strip().lower() == "pubgm"
+        for cat in categories
+    ):
+        categories.append({"game_code": "pubgm", "name": "PUBG Mobile", "game_fields": ["userid"]})
+
     game_count = 0
     product_count = 0
     # Katalogni yangilash mavjud o'yinlarni o'chirib qo'ymasligi kerak.
@@ -3515,7 +3527,11 @@ def sync_catalog():
         if "free" in name.lower() or "freefire" in game_code.lower().replace("_", ""):
             # Free Fire uchun API qaytargan haqiqiy kodlarni logga chiqaramiz.
             log.info("FREEFIRE CATEGORY: name=%s game_code=%s raw=%s", name, game_code, json.dumps(category, ensure_ascii=False)[:500])
+        if game_code.lower() == "pubgm":
+            name = "PUBG Mobile"
         gid = bay2game_game_internal_id(game_code, name)
+        if gid == PUBG_GAME_ID and game_code.lower() != "pubgm":
+            continue
         fields = category.get("game_fields") or category.get("gameFields") or category.get("fields") or category.get("required_fields") or category.get("input_fields") or []
         names = _field_names(fields)
         requires_server = "serverid" in names or "zoneid" in names or "gamezoneid" in names
@@ -3538,6 +3554,15 @@ def sync_catalog():
         data = get_packages_api(gid)
         if not data:
             continue
+        if gid == PUBG_GAME_ID and data.get("packages"):
+            # Eski (Midasbuy) paketlar o'chadi; faqat pubgm paketlari qoladi.
+            try:
+                c = conn()
+                c.execute("UPDATE products SET active=0 WHERE game_id=?", (gid,))
+                c.commit()
+                c.close()
+            except Exception:
+                log.exception("PUBG eski paketlarini o'chirish xatosi")
         for product in data.get("packages", []):
             try:
                 product_code = str(product.get("product_code") or "").strip()
