@@ -463,7 +463,7 @@ def web_catalog():
     c = main_conn()
     games = c.execute(
         "SELECT game_id,name,id_label,requires_server,amount_based "
-        "FROM games WHERE active=1 ORDER BY game_id"
+        "FROM games WHERE active=1 AND LOWER(name) NOT LIKE '%%midasbuy%%' ORDER BY game_id"
     ).fetchall()
     result = []
 
@@ -4377,7 +4377,8 @@ async def games(update, context):
         SELECT *
         FROM games
         WHERE active=1
-          AND LOWER(name) LIKE '%%pubg%%'
+          AND LOWER(name) NOT LIKE '%%b2g gift%%'
+          AND LOWER(name) NOT LIKE '%%midasbuy%%'
         ORDER BY
             CASE
                 WHEN game_id=? THEN 0
@@ -4415,7 +4416,8 @@ async def games(update, context):
                 SELECT *
                 FROM games
                 WHERE active=1
-                  AND LOWER(name) LIKE '%%pubg%%'
+                  AND LOWER(name) NOT LIKE '%%b2g gift%%'
+          AND LOWER(name) NOT LIKE '%%midasbuy%%'
                 ORDER BY
                     CASE
                         WHEN game_id=? THEN 0
@@ -9290,6 +9292,7 @@ def main():
     try:
         c.execute("UPDATE products SET active=0 WHERE COALESCE(provider_product_code,'')='' AND COALESCE(provider,'bay2game')='bay2game'")
         c.execute("UPDATE games SET active=0 WHERE COALESCE(provider_game_code,'')='' AND COALESCE(provider,'bay2game')='bay2game'")
+        c.execute("UPDATE games SET active=0 WHERE LOWER(COALESCE(name,'')) LIKE '%%midasbuy%%'")
         c.commit()
     finally:
         c.close()
