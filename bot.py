@@ -463,7 +463,7 @@ def web_catalog():
     c = main_conn()
     games = c.execute(
         "SELECT game_id,name,id_label,requires_server,amount_based "
-        "FROM games WHERE active=1 AND LOWER(name) NOT LIKE '%%midasbuy%%' ORDER BY game_id"
+        "FROM games WHERE active=1 ORDER BY game_id"
     ).fetchall()
     result = []
 
@@ -4361,6 +4361,12 @@ async def grand_confirm(update, context):
 # BU YERDA API SYNC YO'Q
 # ============================================================
 
+def clean_game_name(name):
+    """O'yin nomidan 'MIDASBUY' so'zini olib tashlaydi: 'PUBG MIDASBUY' -> 'PUBG'."""
+    out = re.sub(r"[\s\-–—_|]*midas\s*buy[\s\-–—_|]*", " ", str(name or ""), flags=re.I).strip()
+    return out or str(name or "")
+
+
 async def games(update, context):
 
     q = update.callback_query
@@ -4378,7 +4384,6 @@ async def games(update, context):
         FROM games
         WHERE active=1
           AND LOWER(name) NOT LIKE '%%b2g gift%%'
-          AND LOWER(name) NOT LIKE '%%midasbuy%%'
         ORDER BY
             CASE
                 WHEN game_id=? THEN 0
@@ -4417,7 +4422,6 @@ async def games(update, context):
                 FROM games
                 WHERE active=1
                   AND LOWER(name) NOT LIKE '%%b2g gift%%'
-          AND LOWER(name) NOT LIKE '%%midasbuy%%'
                 ORDER BY
                     CASE
                         WHEN game_id=? THEN 0
@@ -4445,7 +4449,7 @@ async def games(update, context):
 
         kb.append([
             InlineKeyboardButton(
-                "🎮 " + r["name"],
+                "🎮 " + clean_game_name(r["name"]),
                 callback_data=f"g:{r['game_id']}"
             )
         ])
@@ -4655,7 +4659,7 @@ async def game(update, context):
         )
         return
 
-    game_name = g["name"]
+    game_name = clean_game_name(g["name"])
     id_label = g["id_label"] or "Player ID"
     requires_server = bool(g["requires_server"])
 
@@ -4852,7 +4856,7 @@ async def offer(update, context):
     })
 
     await q.message.reply_text(
-        f"🎮 {r['game_name']}\n"
+        f"🎮 {clean_game_name(r['game_name'])}\n"
         f"📦 {r['package_name']}\n"
         f"💰 Narx: "
         f"{child_price(r['sale_price'], get_child_markup(context)):,.0f} so'm\n\n"
@@ -9292,7 +9296,6 @@ def main():
     try:
         c.execute("UPDATE products SET active=0 WHERE COALESCE(provider_product_code,'')='' AND COALESCE(provider,'bay2game')='bay2game'")
         c.execute("UPDATE games SET active=0 WHERE COALESCE(provider_game_code,'')='' AND COALESCE(provider,'bay2game')='bay2game'")
-        c.execute("UPDATE games SET active=0 WHERE LOWER(COALESCE(name,'')) LIKE '%%midasbuy%%'")
         c.commit()
     finally:
         c.close()
