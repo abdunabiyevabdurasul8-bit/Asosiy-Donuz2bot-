@@ -262,7 +262,7 @@ DEFAULT_MARKUP = Decimal("0")
 PAYMENT_CARD = os.getenv("PAYMENT_CARD", "").strip()
 
 # Telegram Stars / Premium ham Bay2Game katalogi va buyurtma API orqali ishlaydi.
-TELEGRAM_MARKUP_PERCENT = Decimal("4.5")
+TELEGRAM_MARKUP_PERCENT = Decimal("0")
 
 # SIM ustamasi sozlamasi
 SIM_MARKUP_PERCENT = Decimal(os.getenv("SIM_MARKUP_PERCENT", "35"))
@@ -1435,15 +1435,14 @@ def refresh_child_status(bot_id):
     return status
 
 
-def child_price(base_price, markup):
-    return max(0, Decimal(str(base_price or 0)) + Decimal(str(markup or 0))).quantize(Decimal("1"))
+def child_price(base_price, markup=0):
+    # Barcha child botlar ham asosiy katalog narxini ustamasiz ko'rsatadi.
+    return max(Decimal("0"), Decimal(str(base_price or 0))).quantize(Decimal("1"))
 
 
 def get_child_markup(context):
-    if not is_child_bot(context):
-        return Decimal("0")
-    r = child_bot_row(context.bot.id)
-    return Decimal(str(r["markup_uzs"] or 0)) if r else Decimal("0")
+    # Ustama butunlay o'chirilgan.
+    return Decimal("0")
 
 
 def child_turnover(bot_id):
@@ -3152,20 +3151,8 @@ def calc_sale_price(api_uzs):
 
         price = Decimal("0")
 
-    try:
-        markup = Decimal(str(get_setting("donat_markup_percent", DEFAULT_MARKUP)))
-    except Exception:
-        markup = DEFAULT_MARKUP
-
-    sale = price * (
-        Decimal("1")
-        +
-        markup / Decimal("100")
-    )
-
-    return sale.quantize(
-        Decimal("1")
-    )
+    # Foydalanuvchi talabi: API tannarxiga hech qanday foiz qo'shilmaydi.
+    return max(Decimal("0"), price).quantize(Decimal("1"))
 
 
 def recalc_donat_prices(percent):
@@ -3573,25 +3560,8 @@ def sync_catalog():
                 api_uzs = usd * get_bay2game_usd_uzs()
                 package_name = str(product.get("name") or product.get("product_name") or product_code)
                 service_words = (str(name) + " " + package_name).lower()
-                if "premium" in service_words:
-                    try:
-                        markup = Decimal(str(get_setting("premium_markup_percent", TELEGRAM_MARKUP_PERCENT)))
-                    except Exception:
-                        markup = TELEGRAM_MARKUP_PERCENT
-                    sale_price = (api_uzs * (Decimal("1") + markup / Decimal("100"))).quantize(Decimal("1"))
-                elif "star" in service_words:
-                    unit_price = Decimal(str(get_setting("stars_unit_price_uzs", "0") or "0"))
-                    stars_amount = telegram_stars_amount(product_code, package_name)
-                    if unit_price > 0 and stars_amount > 0:
-                        sale_price = (unit_price * stars_amount).quantize(Decimal("1"))
-                    else:
-                        try:
-                            markup = Decimal(str(get_setting("stars_markup_percent", TELEGRAM_MARKUP_PERCENT)))
-                        except Exception:
-                            markup = TELEGRAM_MARKUP_PERCENT
-                        sale_price = (api_uzs * (Decimal("1") + markup / Decimal("100"))).quantize(Decimal("1"))
-                else:
-                    sale_price = calc_sale_price(api_uzs)
+                # Stars, Premium va barcha o'yinlar: Bay2Game API tannarxi, ustamasiz.
+                sale_price = calc_sale_price(api_uzs)
                 product_status = str(product.get("status", "active")).lower()
                 active = 0 if product_status in ("inactive", "disabled", "unavailable", "out_of_stock") else 1
                 c = conn()
@@ -9315,6 +9285,61 @@ async def error_handler(
 
 
 # ============================================================
+# AVTOMATIK KURS VA KATALOG YANGILASH
+# ============================================================
+
+CATALOG_AUTO_SYNC_SECONDS = 30 * 60
+
+
+def update_bay2game_exchange_rate():
+    """O'zbekiston Markaziy bankining USD kursini olib DB sozlamasiga yozadi."""
+    urls = (
+        "https://cbu.uz/uz/arkhiv-kursov-valyut/json/USD/",
+        "https://cbu.uz/uz/arkhiv-kursov-valyut/json/",
+    )
+    last_error = None
+    for url in urls:
+        try:
+            response = requests.get(url, timeout=12, headers={"Accept": "application/json"})
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload if isinstance(payload, list) else payload.get("data", [])
+            for item in rows:
+                if str(item.get("Ccy") or item.get("code") or "").upper() == "USD":
+                    raw = item.get("Rate") or item.get("rate")
+                    rate = Decimal(str(raw).replace(",", "."))
+                    if rate <= 0:
+                        raise ValueError("CBU USD kursi noto'g'ri")
+                    set_setting("bay2game_usd_uzs", str(rate))
+                    log.info("CBU USD kursi yangilandi: %s UZS", rate)
+                    return rate
+            raise ValueError("CBU javobida USD kursi topilmadi")
+        except Exception as exc:
+            last_error = exc
+            log.warning("CBU kursini olishda xato (%s): %s", url, exc)
+    raise RuntimeError(f"USD kursi yangilanmadi: {last_error}")
+
+
+def automatic_catalog_worker():
+    """Bot ishlayotgan paytda kurs va Bay2Game katalogini davriy yangilaydi."""
+    # Telegram polling va DB to'liq ishga tushishi uchun qisqa kutish.
+    import time
+    time.sleep(20)
+    while True:
+        try:
+            update_bay2game_exchange_rate()
+            ok, message = sync_catalog()
+            if ok:
+                log.info("AUTO CATALOG SYNC: %s", message)
+                sync_all_child_catalogs()
+            else:
+                log.error("AUTO CATALOG SYNC bajarilmadi: %s", message)
+        except Exception:
+            log.exception("Avtomatik kurs/katalog yangilashda xato")
+        time.sleep(CATALOG_AUTO_SYNC_SECONDS)
+
+
+# ============================================================
 # MAIN
 # ============================================================
 
@@ -9380,6 +9405,9 @@ def main():
     if Fernet is None:
         raise SystemExit("❌ cryptography o'rnatilmagan. requirements.txt ga cryptography qo'shing.")
 
+    # Bay2Game narxlari va CBU kursini avtomatik yangilash (har 30 daqiqada).
+    threading.Thread(target=automatic_catalog_worker, daemon=True, name="bay2game-auto-sync").start()
+
     # Omonat muddatlarini fon rejimida tekshirish (har 30 soniyada).
     threading.Thread(target=omonat_worker, daemon=True, name="omonat-worker").start()
 
@@ -9441,7 +9469,7 @@ def main():
     )
 
     print(
-        "       CATALOG AUTO SYNC: OFF"
+        "       CATALOG AUTO SYNC: EVERY 30 MINUTES"
     )
 
     print(
