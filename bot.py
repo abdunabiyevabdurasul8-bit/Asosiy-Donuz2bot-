@@ -4704,6 +4704,34 @@ async def game(update, context):
         "requires_server": requires_server
     })
 
+    # PUBG: faqat Bay2Game (pubgm) paketlari; bir xil nominal takrorlansa (masalan 8100UC va 8100)
+    # eng arzonini qoldiramiz.
+    rows = list(rows)
+    if game_id == PUBG_GAME_ID:
+        rows = [
+            r for r in rows
+            if str(r["provider_product_code"] or "").strip()
+            and str(r["provider"] or "bay2game").lower() == "bay2game"
+        ] or rows
+        _best = {}
+        for r in rows:
+            try:
+                _price = float(r["sale_price"] or 0)
+            except Exception:
+                continue
+            _key = re.sub(r"\s*uc$", "", str(r["package_name"] or "").strip().lower())
+            if _key not in _best or _price < float(_best[_key]["sale_price"] or 0):
+                _best[_key] = r
+        rows = list(_best.values())
+
+    # Hamma o'yinlarda paketlar arzondan qimmatga qarab tartiblanadi.
+    def _sale_sort_key(r):
+        try:
+            return (float(r["sale_price"] or 0), int(r["paket_id"]))
+        except Exception:
+            return (float("inf"), 0)
+    rows.sort(key=_sale_sort_key)
+
     markup = get_child_markup(context)
     kb = []
     skipped = 0
