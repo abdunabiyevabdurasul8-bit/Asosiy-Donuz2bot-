@@ -9489,6 +9489,148 @@ def main():
 # RUN
 # ============================================================
 
+# ============================================================
+# TUZATISH: shu blokni bot faylida  if __name__ == "__main__":
+# qatoridan TEPAGA to'liq joylang. Boshqa joyga tegmang.
+# ============================================================
+
+def _norm(v):
+    return re.sub(r"[^a-z0-9]", "", str(v or "").lower())
+
+
+def _ruxsat(game_id, name="", code=""):
+    """Faqat PUBG, Free Fire, Roblox, Google Play."""
+    if int(game_id) in (PUBG_GAME_ID, PUBG_GLOBAL_GAME_ID, ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID):
+        return True
+    return "freefire" in _norm(name) or "freefire" in _norm(code)
+
+
+def faqat_ruxsat_etilganlar():
+    c = conn()
+    try:
+        rows = c.execute("SELECT game_id,name,provider_game_code FROM games").fetchall()
+        for r in rows:
+            if not _ruxsat(r["game_id"], r["name"], r["provider_game_code"]):
+                c.execute("UPDATE games SET active=0 WHERE game_id=?", (r["game_id"],))
+                c.execute("UPDATE products SET active=0 WHERE game_id=?", (r["game_id"],))
+        # Roblox va Google Play faqat YuPay'dan
+        c.execute(
+            "UPDATE products SET active=0 WHERE game_id IN (?,?) AND COALESCE(provider,'bay2game')!='yupay'",
+            (ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID),
+        )
+        c.commit()
+    finally:
+        c.close()
+
+
+# ---------- 1. USTAMA 0 ga tushib qolmaydi ----------
+def calc_sale_price(api_uzs):
+    try:
+        price = Decimal(str(api_uzs))
+    except Exception:
+        price = Decimal("0")
+    c = main_conn()
+    try:
+        r = c.execute("SELECT value FROM settings WHERE key=?", ("donat_markup_percent",)).fetchone()
+    finally:
+        c.close()
+    percent = Decimal(str(r["value"])) if r else Decimal("0")
+    return max(Decimal("0"), price * (1 + percent / 100)).quantize(Decimal("1"))
+
+
+# ---------- 2. Bay2Game'dan faqat PUBG va Free Fire ----------
+_eski_get_games_api = get_games_api
+
+def get_games_api():
+    natija = []
+    for cat in _eski_get_games_api() or []:
+        matn = _norm(" ".join(str(cat.get(k) or "") for k in (
+            "game_code", "gameCode", "category_code", "code", "slug",
+            "name", "game_name", "category_name", "title")))
+        if "pubgm" in matn or "pubgmobile" in matn or "freefire" in matn:
+            natija.append(cat)
+    return natija
+
+
+# ---------- 3. Har yangilanishda YuPay ham yangilanadi ----------
+_eski_sync_catalog = sync_catalog
+
+def sync_catalog():
+    xabarlar, holatlar = [], []
+    for fn in (_eski_sync_catalog, sync_yupay_roblox_catalog, sync_yupay_google_play_catalog):
+        try:
+            ok, msg = fn()
+        except Exception as exc:
+            log.exception("Katalog yangilash xatosi")
+            ok, msg = False, str(exc)
+        holatlar.append(ok)
+        xabarlar.append(msg)
+    faqat_ruxsat_etilganlar()
+    return any(holatlar), "\n".join(xabarlar)
+
+
+_eski_mlbb_global = ensure_mobile_legends_global_catalog
+
+def ensure_mobile_legends_global_catalog():
+    _eski_mlbb_global()
+    faqat_ruxsat_etilganlar()   # bot yonganda ham ishlaydi
+
+
+# ---------- 4. Boshqa o'yinlarni sotib bo'lmaydi ----------
+_eski_api_post = api_post
+
+def api_post(path, body):
+    if path == "/order":
+        gid = int(body.get("game_id") or 0)
+        c = conn()
+        try:
+            g = c.execute("SELECT name,provider_game_code FROM games WHERE game_id=?", (gid,)).fetchone()
+        finally:
+            c.close()
+        if (gid in (ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID) or not g
+                or not _ruxsat(gid, g["name"], g["provider_game_code"])):
+            return 400, {"ok": False, "error": "Bu mahsulot bu yo'l orqali sotilmaydi."}
+    return _eski_api_post(path, body)
+
+
+GRAND_MOBILE_PRICES.clear()
+
+_eski_web_catalog = web_catalog
+
+def web_catalog():
+    # Saytda Roblox/Google Play yo'q: ular faqat bot orqali (YuPay)
+    return [g for g in _eski_web_catalog()
+            if g["game_id"] not in (GRAND_MOBILE_GAME_ID, ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID)
+            and _ruxsat(g["game_id"], g["name"])]
+
+
+_eski_web_create_order = web_create_order
+
+def web_create_order(payload, user_id):
+    if str(payload.get("game_id")) in (str(ROBLOX_GAME_ID), str(GOOGLE_PLAY_GAME_ID)):
+        return {"ok": False, "error": "Roblox va Google Play faqat bot orqali sotiladi."}
+    return _eski_web_create_order(payload, user_id)
+
+
+_eski_main_menu = main_menu
+
+def main_menu():
+    return InlineKeyboardMarkup([
+        row for row in _eski_main_menu().inline_keyboard
+        if row[0].callback_data not in ("grand_mobile", "telegram_services")
+    ])
+
+
+async def _yopiq(update, context, *args):
+    context.user_data.clear()
+    await update.callback_query.message.reply_text("❌ Bu xizmat mavjud emas.", reply_markup=main_menu())
+
+
+grand_mobile = grand_package = grand_confirm = _yopiq
+bay2game_telegram_menu = bay2game_telegram_type = bay2game_telegram_game = _yopiq
+bay2game_telegram_package = bay2game_telegram_confirm = _yopiq
+
+
 if __name__ == "__main__":
 
     main()
