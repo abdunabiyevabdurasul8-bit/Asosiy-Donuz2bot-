@@ -9499,10 +9499,10 @@ def _norm(v):
 
 
 def _ruxsat(game_id, name="", code=""):
-    """Faqat PUBG, Free Fire, Roblox, Google Play."""
-    if int(game_id) in (PUBG_GAME_ID, PUBG_GLOBAL_GAME_ID, ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID):
+    """Faqat PUBG Global, Free Fire Global, Roblox, Google Play (US)."""
+    if int(game_id) in (PUBG_GAME_ID, ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID):
         return True
-    return "freefire" in _norm(name) or "freefire" in _norm(code)
+    return "freefireglobal" in (_norm(name), _norm(code))
 
 
 def faqat_ruxsat_etilganlar():
@@ -9518,6 +9518,8 @@ def faqat_ruxsat_etilganlar():
             "UPDATE products SET active=0 WHERE game_id IN (?,?) AND COALESCE(provider,'bay2game')!='yupay'",
             (ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID),
         )
+        c.execute("UPDATE games SET name=? WHERE game_id=?", ("PUBG Mobile Global", PUBG_GAME_ID))
+        c.execute("UPDATE games SET name=? WHERE game_id=?", ("Google Play Global", GOOGLE_PLAY_GAME_ID))
         c.commit()
     finally:
         c.close()
@@ -9542,14 +9544,52 @@ def calc_sale_price(api_uzs):
 _eski_get_games_api = get_games_api
 
 def get_games_api():
-    natija = []
+    pubg, freefire = [], []
     for cat in _eski_get_games_api() or []:
         matn = _norm(" ".join(str(cat.get(k) or "") for k in (
             "game_code", "gameCode", "category_code", "code", "slug",
             "name", "game_name", "category_name", "title")))
-        if "pubgm" in matn or "pubgmobile" in matn or "freefire" in matn:
-            natija.append(cat)
+        if "pubgm" in matn or "pubgmobile" in matn:
+            pubg.append(cat)
+        elif "freefire" in matn:
+            freefire.append((("global" not in matn), len(freefire), cat))
+    natija = pubg
+    if freefire:
+        natija.append(dict(min(freefire)[2], name="Free Fire Global"))
     return natija
+
+
+# ---------- Google Play: faqat US, nomi "Google Play Global" ----------
+_eski_gp_sync = sync_yupay_google_play_catalog
+
+def sync_yupay_google_play_catalog():
+    ok, msg = _eski_gp_sync()
+    if not ok:
+        return ok, msg
+    us = re.compile(r"(?<![a-z])(us|usa)(?![a-z])|united states|сша|🇺🇸")
+    topildi, bolimlar = 0, set()
+    c = conn()
+    try:
+        rows = c.execute(
+            "SELECT paket_id,game_name,package_name FROM products "
+            "WHERE game_id=? AND provider='yupay' AND active=1", (GOOGLE_PLAY_GAME_ID,)
+        ).fetchall()
+        for r in rows:
+            bolimlar.add(str(r["game_name"]))
+            if us.search(f"{r['game_name']} {r['package_name']}".lower()):
+                c.execute("UPDATE products SET game_name=? WHERE game_id=? AND paket_id=?",
+                          ("Google Play Global", GOOGLE_PLAY_GAME_ID, r["paket_id"]))
+                topildi += 1
+            else:
+                c.execute("UPDATE products SET active=0 WHERE game_id=? AND paket_id=?",
+                          (GOOGLE_PLAY_GAME_ID, r["paket_id"]))
+        c.execute("UPDATE games SET name=? WHERE game_id=?", ("Google Play Global", GOOGLE_PLAY_GAME_ID))
+        c.commit()
+    finally:
+        c.close()
+    if not topildi:
+        return False, "Google Play US topilmadi. YuPay bo'limlari: " + ", ".join(sorted(bolimlar))[:700]
+    return True, f"Google Play Global yangilandi: {topildi} ta paket."
 
 
 # ---------- 3. Har yangilanishda YuPay ham yangilanadi ----------
@@ -9617,7 +9657,7 @@ _eski_main_menu = main_menu
 def main_menu():
     return InlineKeyboardMarkup([
         row for row in _eski_main_menu().inline_keyboard
-        if row[0].callback_data not in ("grand_mobile", "telegram_services")
+        if row[0].callback_data not in ("grand_mobile", "telegram_services", "withdraw")
     ])
 
 
@@ -9629,6 +9669,16 @@ async def _yopiq(update, context, *args):
 grand_mobile = grand_package = grand_confirm = _yopiq
 bay2game_telegram_menu = bay2game_telegram_type = bay2game_telegram_game = _yopiq
 bay2game_telegram_package = bay2game_telegram_confirm = _yopiq
+
+
+# ---------- Balans yechish olib tashlandi ----------
+withdrawal_start = _yopiq
+
+
+async def handle_withdrawal_text(update, context, state, text):
+    context.user_data.clear()
+    await update.message.reply_text("❌ Bu xizmat mavjud emas.", reply_markup=main_menu())
+    return True
 
 
 if __name__ == "__main__":
