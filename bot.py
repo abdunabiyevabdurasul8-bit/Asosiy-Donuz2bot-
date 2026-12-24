@@ -4379,6 +4379,8 @@ async def games(update, context):
         FROM games
         WHERE active=1
           AND LOWER(name) NOT LIKE '%%b2g gift%%'
+          AND LOWER(name) NOT LIKE '%%telegram%%'
+          AND LOWER(COALESCE(provider_game_code,'')) NOT LIKE '%%telegram%%'
         ORDER BY
             CASE WHEN LOWER(name) LIKE '%%pubg%%' THEN 0 ELSE 1 END,
             CASE
@@ -4418,6 +4420,8 @@ async def games(update, context):
                 FROM games
                 WHERE active=1
                   AND LOWER(name) NOT LIKE '%%b2g gift%%'
+                  AND LOWER(name) NOT LIKE '%%telegram%%'
+                  AND LOWER(COALESCE(provider_game_code,'')) NOT LIKE '%%telegram%%'
                 ORDER BY
                     CASE WHEN LOWER(name) LIKE '%%pubg%%' THEN 0 ELSE 1 END,
                     CASE
@@ -9502,10 +9506,49 @@ def _ruxsat(game_id, name="", code=""):
     """Faqat PUBG Global, Free Fire Global, Roblox, Google Play (US)."""
     if int(game_id) in (PUBG_GAME_ID, ROBLOX_GAME_ID, GOOGLE_PLAY_GAME_ID):
         return True
+    if "telegram" in _norm(name) or "telegram" in _norm(code):
+        return True
     return "freefireglobal" in (_norm(name), _norm(code))
 
 
+def telegram_narxlari():
+    unit = Decimal(str(get_setting("stars_unit_price_uzs", "0") or "0"))
+    stars = Decimal(str(get_setting("stars_markup_percent", "0") or "0"))
+    premium = Decimal(str(get_setting("premium_markup_percent", "0") or "0"))
+    c = conn()
+    try:
+        rows = c.execute(
+            "SELECT game_id,paket_id,package_name,provider_product_code,api_price_uzs FROM products"
+        ).fetchall()
+        for r in rows:
+            code = str(r["provider_product_code"] or "").upper()
+            if not code.startswith("TELEGRAM_"):
+                continue
+            base = Decimal(str(r["api_price_uzs"] or 0))
+            soni = telegram_stars_amount(code, r["package_name"])
+            if soni and unit > 0:
+                narx = unit * soni
+            else:
+                narx = base * (1 + (stars if soni else premium) / 100)
+            c.execute("UPDATE products SET sale_price=? WHERE game_id=? AND paket_id=?",
+                      (float(narx.quantize(Decimal("1"))), r["game_id"], r["paket_id"]))
+        c.commit()
+    finally:
+        c.close()
+
+
+_eski_admin_text = admin_text_handler
+
+async def admin_text_handler(update, context):
+    state = context.user_data.get("admin_state")
+    handled = await _eski_admin_text(update, context)
+    if state in ("markup_premium", "markup_stars"):
+        telegram_narxlari()
+    return handled
+
+
 def faqat_ruxsat_etilganlar():
+    telegram_narxlari()
     c = conn()
     try:
         rows = c.execute("SELECT game_id,name,provider_game_code FROM games").fetchall()
@@ -9544,16 +9587,18 @@ def calc_sale_price(api_uzs):
 _eski_get_games_api = get_games_api
 
 def get_games_api():
-    pubg, freefire = [], []
+    pubg, freefire, telegram = [], [], []
     for cat in _eski_get_games_api() or []:
         matn = _norm(" ".join(str(cat.get(k) or "") for k in (
             "game_code", "gameCode", "category_code", "code", "slug",
             "name", "game_name", "category_name", "title")))
         if "pubgm" in matn or "pubgmobile" in matn:
             pubg.append(cat)
+        elif "telegram" in matn:
+            telegram.append(cat)
         elif "freefire" in matn:
             freefire.append((("global" not in matn), len(freefire), cat))
-    natija = pubg
+    natija = pubg + telegram
     if freefire:
         natija.append(dict(min(freefire)[2], name="Free Fire Global"))
     return natija
@@ -9657,7 +9702,7 @@ _eski_main_menu = main_menu
 def main_menu():
     return InlineKeyboardMarkup([
         row for row in _eski_main_menu().inline_keyboard
-        if row[0].callback_data not in ("grand_mobile", "telegram_services", "withdraw")
+        if row[0].callback_data not in ("grand_mobile", "withdraw")
     ])
 
 
@@ -9667,8 +9712,6 @@ async def _yopiq(update, context, *args):
 
 
 grand_mobile = grand_package = grand_confirm = _yopiq
-bay2game_telegram_menu = bay2game_telegram_type = bay2game_telegram_game = _yopiq
-bay2game_telegram_package = bay2game_telegram_confirm = _yopiq
 
 
 # ---------- Balans yechish olib tashlandi ----------
