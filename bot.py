@@ -9586,9 +9586,53 @@ def calc_sale_price(api_uzs):
 # ---------- 2. Bay2Game'dan faqat PUBG va Free Fire ----------
 _eski_get_games_api = get_games_api
 
+
+def _bolim_kodi(cat):
+    for k in ("game_code", "gameCode", "category_code", "categoryCode", "game_id",
+              "category_id", "code", "slug", "id"):
+        if cat.get(k) not in (None, ""):
+            return str(cat[k]).strip()
+    return ""
+
+
+def _telegram_bolimlari(barchasi, nomidan):
+    """Nomidan topilmasa, TELEGRAM_ paket kodi bor bo'limlarni qidiradi."""
+    # Avval aniq game_code bilan so'raymiz: kategoriyalar ro'yxatida bo'lmasligi mumkin.
+    topilgan, korilgan = [], set()
+    nomzodlar = [{"game_code": k, "name": "Telegram"} for k in
+                 ("telegram", "TELEGRAM", "Telegram", "telegram_stars", "telegram_premium")]
+    for cat in nomzodlar + list(nomidan):
+        _, data = bay2game_request("/products", {"game_code": _bolim_kodi(cat)})
+        matn = json.dumps(data, default=str).upper()
+        kodlar = set(re.findall(r"TELEGRAM_(?:\d+_STARS|PREMIUM_\d+_MONTHS?)", matn))
+        if kodlar - korilgan:
+            korilgan |= kodlar
+            topilgan.append(cat)
+    if not topilgan:
+        for cat in barchasi:
+            kod = _bolim_kodi(cat)
+            matn = _norm(json.dumps(cat, ensure_ascii=False, default=str))
+            if not kod or any(x in matn for x in ("pubg", "freefire", "roblox", "googleplay")):
+                continue
+            _, data = bay2game_request("/products", {"game_code": kod})
+            if "TELEGRAM_" in json.dumps(data, default=str).upper():
+                topilgan.append(cat)
+    if not topilgan:
+        log.warning("Telegram Stars/Premium bo'limi topilmadi. Bay2Game bo'limlari: %s",
+                    ", ".join(_bolim_kodi(c) for c in barchasi)[:1500])
+    natija = []
+    for cat in topilgan:
+        nom = str(cat.get("name") or cat.get("game_name") or cat.get("title") or _bolim_kodi(cat))
+        if "telegram" not in nom.lower():
+            nom = "Telegram " + nom
+        natija.append(dict(cat, name=nom))
+    return natija
+
+
 def get_games_api():
     pubg, freefire, telegram = [], [], []
-    for cat in _eski_get_games_api() or []:
+    barchasi = _eski_get_games_api() or []
+    for cat in barchasi:
         matn = _norm(" ".join(str(cat.get(k) or "") for k in (
             "game_code", "gameCode", "category_code", "code", "slug",
             "name", "game_name", "category_name", "title")))
@@ -9598,7 +9642,7 @@ def get_games_api():
             telegram.append(cat)
         elif "freefire" in matn:
             freefire.append((("global" not in matn), len(freefire), cat))
-    natija = pubg + telegram
+    natija = pubg + _telegram_bolimlari(barchasi, telegram)
     if freefire:
         natija.append(dict(min(freefire)[2], name="Free Fire Global"))
     return natija
