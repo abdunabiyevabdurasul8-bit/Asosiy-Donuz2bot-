@@ -622,6 +622,8 @@ def web_create_order(payload, user_id):
 
     provider_order_id = str(data.get("order_id", ""))
     order_status = str(data.get("status", "processing"))
+    buyurtma_yoz(0, user_id, provider_order_id, game_id, paket_id, product_name,
+                 player_id, price, order_status, server_id)
     notice = (
         f"🛒 YANGI BUYURTMA\n\n📦 {product_name}\n"
         f"🆔 O'yinchi ID: {player_id}\n"
@@ -1647,6 +1649,33 @@ def b2tg_now_text():
     return datetime.now(_B2TG_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def buyurtma_yoz(bot_id, uid, order_id, game_id, paket_id, nom, player_id,
+                 narx, status, server_id="", service_type=""):
+    try:
+        c = conn()
+        try:
+            now = datetime.now().isoformat()
+            c.execute(
+                "INSERT INTO orders(bot_id,user_id,playpay_order_id,provider_order_id,game_id,paket_id,"
+                "product_name,player_id,fields_json,sale_price,status,created_at,updated_at,provider,service_type) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (int(bot_id or 0), int(uid), str(order_id), str(order_id), int(game_id or 0),
+                 int(paket_id or 0), str(nom), str(player_id),
+                 json.dumps({"server_id": server_id} if server_id else {}),
+                 float(narx), str(status), now, now, "bay2game", service_type),
+            )
+            c.commit()
+        finally:
+            c.close()
+    except Exception:
+        log.exception("Buyurtmani bazaga yozishda xato: %s", order_id)
+
+
+def save_external_order(uid, provider, service_type, order_id, target, price=0, status="processing"):
+    buyurtma_yoz(0, uid, order_id, 0, 0, "Telegram " + service_type.title(), target,
+                 price, status, service_type=service_type)
+
+
 async def b2tg_admin_report(context, *, result, uid, username, game_name,
                             product_name, price, started_at, order_id="-",
                             http_status="-", api_data=None, balance_action="-"):
@@ -1977,7 +2006,7 @@ async def bay2game_telegram_confirm(update, context):
         final_status = str(api_data.get("status", "processing"))
         await _b2tg_edit_or_replace(
             q,
-            f"✅ Buyurtma qabul qilindi!\n\n🆔 Buyurtma: {order_id}\n👤 @{username}\n📦 {game_name} — {product_name}\n💰 {price:,.0f} so'm\n📊 Holat: {final_status}\n🕒 {started_at}",
+            f"✅ Buyurtma qabul qilindi!\n\n🆔 Buyurtma: {order_id}\n👤 @{username}\n📦 {game_name} — {product_name}\n💰 {price:,.0f} so'm\n📊 Holat: {holat(final_status)}\n🕒 {started_at}",
             reply_markup=None, parse_mode=None,
         )
         await b2tg_admin_report(
@@ -2000,7 +2029,7 @@ async def bay2game_telegram_confirm(update, context):
         # Faqat provayder aniq yakuniy rad etgan bo'lsa qaytaramiz.
         # Timeout, HTTP 402 yoki noaniq javobda mahsulot yetib borishi mumkin;
         # bunday vaziyatda avtomatik refund ikki marta foyda berib qo'yishi mumkin.
-        definite_failure = provider_status in ("failed", "failure", "rejected", "cancelled", "canceled")
+        definite_failure = api_data.get("ok") is False or provider_status in XATO_HOLATLAR
         if definite_failure:
             add_balance(uid, price, "refund", f"Telegram buyurtma qaytarildi: {product_name}")
             balance_action = f"+{price:,.0f} so'm (aniq rad etildi, refund)"
@@ -2641,6 +2670,9 @@ def bay2game_create_order(product_code, player_id, server_id=""):
         status < 200 or status >= 300 or not raw.get("ok")
         or order_status in ("failed", "failure", "error", "rejected", "cancelled")
     )
+    if status == 0 or status >= 500:
+        return status, {"ok": True, "order_id": reference, "reference": reference,
+                        "status": "processing", "raw": raw}
     if failed:
         error_text = str(
             raw.get("error") or raw.get("message") or
@@ -3970,9 +4002,6 @@ def admin_kb(context=None):
     ]
     if show_platform_controls:
         rows.append([InlineKeyboardButton("🤖 Avto to'lov", callback_data="adm_autopay")])
-        rows.append([InlineKeyboardButton("🔄 Katalog", callback_data="a_sync")])
-        rows.append([InlineKeyboardButton("🎮 Roblox katalogi (YuPay)", callback_data="a_yupay_roblox_sync")])
-        rows.append([InlineKeyboardButton("▶️ Google Play katalogi (YuPay)", callback_data="a_yupay_google_sync")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -5217,7 +5246,7 @@ async def confirm(update, context):
 
         # Foydalanuvchiga provider/API yoki sayt nomi ko'rsatilmaydi.
         await q.message.reply_text(
-            "❌ Xatolik\n\n"
+            "❌ Buyurtma bekor qilindi\n\n"
             f"💰 Pul balansingizga qaytarildi: {price:,.0f} so'm",
             reply_markup=main_menu()
         )
@@ -5296,6 +5325,11 @@ async def confirm(update, context):
         )
     )
 
+    if order_provider != "yupay":
+        buyurtma_yoz(context.bot.id, uid, playpay_id, game_id, paket_id,
+                     context.user_data.get("offer_name", "Paket"), player_id, price,
+                     order_status, server_id if requires_server else "")
+
     # Buyurtma bazaga yozilmaydi. Provayder IDsi xabar uchun ishlatiladi.
     local_order_id = str(playpay_id or "QABUL QILINDI")
 
@@ -5330,7 +5364,7 @@ async def confirm(update, context):
             f"{user_extra}"
             f"💰 {price:,.0f} so'm\n"
             f"🔢 Buyurtma raqami: {playpay_id}\n"
-            f"📊 Status: {order_status}",
+            f"📊 Holat: {holat(order_status)}",
             reply_markup=main_menu()
         )
 
@@ -6438,7 +6472,7 @@ async def orders_cb(update, context):
 
         text += (
             f"💰 {r['sale_price']:,.0f} so'm\n"
-            f"📊 {r['status']}\n"
+            f"📊 {holat(r['status'])}\n"
             f"🔢 Buyurtma ID: "
             f"{r['playpay_order_id']}\n"
             f"🕐 {r['created_at']}\n\n"
@@ -6784,13 +6818,18 @@ async def admin_users(update, context):
             f"🆔 ID: {r['user_id']}\n"
             f"🔗 @{r['username'] or 'yo‘q'}\n"
             f"💰 Balans: "
-            f"{r['balance']:,.0f} so'm\n"
+            f"{(r['balance'] or 0):,.0f} so'm\n"
             f"📅 {r['created_at']}\n\n"
         )
 
-    await q.message.reply_text(
-        text
-    )
+    qism = ""
+    for blok in text.split("\n\n"):
+        if len(qism) + len(blok) > 3500:
+            await q.message.reply_text(qism)
+            qism = ""
+        qism += blok + "\n\n"
+    if qism.strip():
+        await q.message.reply_text(qism)
 
 
 # ============================================================
@@ -7946,127 +7985,84 @@ def refund_yupay_once(provider_order_id, user_id, amount, note="YuPay order refu
 # ORDER STATUS
 # ============================================================
 
-async def check_orders(context):
+XATO_HOLATLAR = ("failed", "failure", "rejected", "cancelled", "canceled", "refunded")
+OK_HOLATLAR = ("success", "completed", "complete", "done", "delivered")
 
+
+def holat(status):
+    st = str(status or "").lower()
+    if st in OK_HOLATLAR:
+        return "✅ Muvaffaqiyatli"
+    if st in XATO_HOLATLAR:
+        return "❌ Bekor qilindi"
+    return "⏳ Kutilmoqda"
+
+
+def bay2game_holati(reference):
+    """Aniq javob bo'lmasa 'processing' qaytaradi: pul xato qaytarilmasin."""
+    code, data = bay2game_request("/check_order", {"reference": str(reference)})
+    if not 200 <= code < 300:
+        return "processing"
+    nested = data.get("data") if isinstance(data.get("data"), dict) else data
+    order = nested.get("order") if isinstance(nested.get("order"), dict) else nested
+    if order is data and str(order.get("reference") or "") != str(reference):
+        return "processing"
+    st = str(order.get("status") or "").lower()
+    if st in OK_HOLATLAR:
+        return "success"
+    if st in XATO_HOLATLAR:
+        return "failed"
+    return "processing"
+
+
+async def check_orders(context):
     set_request_db(context)
     c = conn()
-
     rows = c.execute(
-        """
-        SELECT *
-        FROM orders
-        WHERE LOWER(status) IN ('processing','pending','in_progress')
-          AND COALESCE(NULLIF(provider_order_id,''), NULLIF(playpay_order_id,'')) IS NOT NULL
-          AND COALESCE(NULLIF(provider_order_id,''), NULLIF(playpay_order_id,'')) != ''
-          AND COALESCE(provider,'bay2game') IN ('bay2game','yupay')
-        ORDER BY id ASC
-        LIMIT 30
-        """
+        "SELECT * FROM orders WHERE LOWER(status) IN ('processing','pending','in_progress') "
+        "ORDER BY updated_at ASC LIMIT 30"
     ).fetchall()
-
     c.close()
 
     for r in rows:
-
         try:
-            if str(r["provider"] or "bay2game") == "yupay":
-                status, data = await asyncio.to_thread(
-                    get_yupay_order,
-                    r["provider_order_id"] or r["playpay_order_id"]
-                )
-                if not data.get("ok"):
-                    continue
-                order = data.get("order", {})
-                raw_status = str(order.get("status", r["status"]) or r["status"]).lower()
-                new_status = "success" if raw_status == "delivered" and (str(r["service_type"] or "") != "gift_card" or bool(data.get("delivery_code"))) else "processing"
-                if raw_status == "failed":
-                    try:
-                        refunded = Decimal(str(order.get("refunded_usd") or "0"))
-                        charged = Decimal(str(order.get("price_usd") or "0"))
-                    except Exception:
-                        refunded, charged = Decimal("0"), Decimal("0")
-                    if charged > 0 and refunded >= charged:
-                        refund_ok = refund_yupay_once(
-                            r["provider_order_id"] or r["playpay_order_id"],
-                            int(r["user_id"]),
-                            Decimal(str(r["sale_price"] or 0)),
-                            f"Buyurtma #{r['id']} to'liq qaytarildi"
-                        )
-                        new_status = "failed" if refund_ok else "processing"
-                    else:
-                        new_status = "processing"
-                old_status = str(r["status"] or "").lower()
-                if new_status != old_status:
-                    c = conn()
-                    c.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?", (new_status, datetime.now().isoformat(), r["id"]))
-                    c.commit(); c.close()
-                    if new_status == "success":
-                        code = str(data.get("delivery_code") or "")
-                        msg = f"✅ Buyurtma #{r['id']} yetkazildi."
-                        if code:
-                            msg += f"\n\n🎁 Gift Card kodi:\n<code>{html.escape(code)}</code>"
-                        await context.bot.send_message(r["user_id"], msg, parse_mode="HTML")
-                    elif new_status == "failed":
-                        await context.bot.send_message(r["user_id"], f"❌ Buyurtma #{r['id']} bajarilmadi. To'lov balansingizga qaytarildi.")
-                continue
+            ref = r["provider_order_id"] or r["playpay_order_id"]
+            new_status, code = "processing", ""
+            if ref and str(r["provider"] or "bay2game") == "yupay":
+                _, data = await asyncio.to_thread(get_yupay_order, ref)
+                if data.get("ok"):
+                    st = str(data.get("status") or "").lower()
+                    code = str(data.get("delivery_code") or "")
+                    if st in XATO_HOLATLAR:
+                        new_status = "failed"
+                    elif st in OK_HOLATLAR and (str(r["service_type"] or "") != "gift_card" or code):
+                        new_status = "success"
+            elif ref:
+                new_status = await asyncio.to_thread(bay2game_holati, ref)
 
-            status, data = await asyncio.to_thread(
-                get_playpay_order,
-                (r["provider_order_id"] if r["provider_order_id"] else r["playpay_order_id"])
-            )
-
-            if not data.get("ok"):
-
-                continue
-
-            order = data.get(
-                "order",
-                data
-            )
-
-            new_status = str(order.get("status", r["status"]) or r["status"]).lower()
-            if new_status in ("completed", "complete", "done", "success"):
-                new_status = "success"
-            elif new_status in ("failed", "failure", "rejected", "cancelled", "canceled"):
-                new_status = "failed"
-            elif new_status in ("pending", "processing", "in_progress", "queued"):
-                new_status = "processing" if new_status != "pending" else "pending"
-
-            if new_status == str(r["status"]).lower():
-
-                continue
+            # Avval pul qaytariladi; yozilmasa keyingi tekshiruvda qayta uriniladi.
+            if new_status == "failed" and not refund_yupay_once(
+                    ref, int(r["user_id"]), Decimal(str(r["sale_price"] or 0)),
+                    f"Buyurtma #{r['id']} bekor qilindi"):
+                new_status = "processing"
 
             c = conn()
-
-            c.execute(
-                """
-                UPDATE orders
-                SET status=?,
-                    updated_at=?
-                WHERE id=?
-                """,
-                (
-                    new_status,
-                    datetime.now().isoformat(),
-                    r["id"]
-                )
-            )
-
+            c.execute("UPDATE orders SET status=?,updated_at=? WHERE id=?",
+                      (new_status, datetime.now().isoformat(), r["id"]))
             c.commit()
             c.close()
 
-            await context.bot.send_message(
-                r["user_id"],
-                f"📦 Buyurtma #{r['id']}\n\n"
-                f"📊 Yangi status: {new_status}"
-            )
+            if new_status == "processing":
+                continue
+            msg = f"📦 Buyurtma #{r['id']} — {html.escape(str(r['product_name']))}\n📊 {holat(new_status)}"
+            if new_status == "failed":
+                msg += f"\n💰 {float(r['sale_price'] or 0):,.0f} so'm balansingizga qaytarildi."
+            elif code:
+                msg += f"\n\n🎁 Gift Card kodi:\n<code>{html.escape(code)}</code>"
+            await context.bot.send_message(r["user_id"], msg, parse_mode="HTML")
+        except Exception:
+            log.exception("Buyurtma holatini tekshirishda xato")
 
-        except Exception as e:
-
-            log.error(
-                "Order status xatosi: %s",
-                e
-            )
 
 
 import time
@@ -9292,7 +9288,7 @@ async def error_handler(
 # AVTOMATIK KURS VA KATALOG YANGILASH
 # ============================================================
 
-CATALOG_AUTO_SYNC_SECONDS = 30 * 60
+CATALOG_AUTO_SYNC_SECONDS = 5 * 60 * 60
 
 
 def update_bay2game_exchange_rate():
@@ -9330,8 +9326,12 @@ def automatic_catalog_worker():
     import time
     time.sleep(20)
     while True:
+        ok = False
         try:
-            update_bay2game_exchange_rate()
+            try:
+                update_bay2game_exchange_rate()
+            except Exception:
+                log.warning("Kurs yangilanmadi, oxirgi kurs ishlatiladi")
             ok, message = sync_catalog()
             if ok:
                 log.info("AUTO CATALOG SYNC: %s", message)
@@ -9340,7 +9340,7 @@ def automatic_catalog_worker():
                 log.error("AUTO CATALOG SYNC bajarilmadi: %s", message)
         except Exception:
             log.exception("Avtomatik kurs/katalog yangilashda xato")
-        time.sleep(CATALOG_AUTO_SYNC_SECONDS)
+        time.sleep(CATALOG_AUTO_SYNC_SECONDS if ok else 600)
 
 
 # ============================================================
@@ -9722,6 +9722,63 @@ async def handle_withdrawal_text(update, context, state, text):
     context.user_data.clear()
     await update.message.reply_text("❌ Bu xizmat mavjud emas.", reply_markup=main_menu())
     return True
+
+
+# ---------- So'rov cheklovi: 1 minutda 50 ta ----------
+LIMIT_SONI, LIMIT_VAQT = 50, 60
+_sorovlar, _limit_lock = {}, threading.Lock()
+
+
+def limit_oshdi(kalit):
+    now = time.monotonic()
+    with _limit_lock:
+        if len(_sorovlar) > 10000:
+            for k in [k for k, v in _sorovlar.items() if now - v[-1] >= LIMIT_VAQT]:
+                del _sorovlar[k]
+        q = [t for t in _sorovlar.get(kalit, []) if now - t < LIMIT_VAQT]
+        oshdi = len(q) >= LIMIT_SONI
+        if not oshdi:
+            q.append(now)
+        _sorovlar[kalit] = q
+    return oshdi
+
+
+def _cheklangan(handler):
+    async def ichki(update, context):
+        u = update.effective_user
+        if u and u.id != int(bot_admin_id(context) or 0) and limit_oshdi((context.bot.id, u.id)):
+            if update.callback_query:
+                await update.callback_query.answer(
+                    "⏳ Juda ko'p so'rov. 1 daqiqa kuting.", show_alert=True)
+            return
+        return await handler(update, context)
+    return ichki
+
+
+start, admin_command, cancel_command, subscription_check_callback, callback_router, text_router, media_router = map(
+    _cheklangan, (start, admin_command, cancel_command, subscription_check_callback,
+                  callback_router, text_router, media_router))
+
+# Sayt: har bir IP uchun
+_eski_parse_request = WebAPIHandler.parse_request
+
+
+def _parse_request_limit(self):
+    if not _eski_parse_request(self):
+        return False
+    if self.path not in ("/", "/health") and limit_oshdi(("ip", _sec_client_ip(self))):
+        self.send_response(429)
+        self.send_header("Retry-After", "60")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self._cors()
+        self.end_headers()
+        self.close_connection = True
+        return False
+    return True
+
+
+WebAPIHandler.parse_request = _parse_request_limit
 
 
 if __name__ == "__main__":
