@@ -211,7 +211,9 @@ BAY2GAME_API_KEY = os.getenv("BAY2GAME_API_KEY", "").strip()
 PLAYPAY_API_KEY = os.getenv("PLAYPAY_API_KEY", "").strip()
 PLAYPAY_BASE = os.getenv("PLAYPAY_BASE", "https://playpay.uz/api/v1").rstrip("/")
 ORDER_CHANNEL_ID = os.getenv("ORDER_CHANNEL_ID", "@Donuz_Buyurtmlar").strip() or "@Donuz_Buyurtmlar"
-BAY2GAME_BASE = os.getenv("BAY2GAME_BASE", "https://api.bay2game.xyz/api").rstrip("/")
+BAY2GAME_BASE = os.getenv("BAY2GAME_BASE", "https://api.bay2game.com/api").rstrip("/")
+if "bay2game.xyz" in BAY2GAME_BASE:
+    BAY2GAME_BASE = "https://api.bay2game.com/api"
 # YuPay faqat Roblox katalogi/buyurtmalari uchun ishlatiladi.
 _yupay_base_raw = os.getenv("YUPAY_BASE", "https://api.yupay.uz")
 _yupay_base_match = re.search(r"https?://[^\s\"']+", _yupay_base_raw or "")
@@ -2605,6 +2607,8 @@ def playpay_check_id(game_id, player_id, server_id=None, charname=None):
 
         game_name = str(local_game["name"] or "").strip().lower()
         game_code = str(local_game["provider_game_code"] or "").strip().lower()
+        if "pubg" in game_name:
+            game_code = "pubgm"
         if not game_code:
             if "pubg" in game_name:
                 game_code = "pubgm"
@@ -3423,8 +3427,8 @@ def ensure_pubg():
     c = conn()
     try:
         c.execute(
-            "UPDATE games SET name=?, provider_game_code=?, active=1 WHERE game_id=?",
-            ("PUBG Mobile", "pubgm", PUBG_GAME_ID)
+            "UPDATE games SET name=?, provider_game_code=COALESCE(NULLIF(provider_game_code,''),'pubg_mobile'), active=1 WHERE game_id=?",
+            ("PUBG Mobile", PUBG_GAME_ID)
         )
         c.commit()
     finally:
@@ -3500,11 +3504,6 @@ def sync_catalog():
         cat for cat in categories
         if not (isinstance(cat, dict) and "midasbuy" in re.sub(r"[^a-z0-9]", "", json.dumps(cat, ensure_ascii=False).lower()[:300]))
     ]
-    if not any(
-        isinstance(cat, dict) and str(cat.get("game_code") or cat.get("gameCode") or cat.get("code") or cat.get("slug") or cat.get("id") or "").strip().lower() == "pubgm"
-        for cat in categories
-    ):
-        categories.append({"game_code": "pubgm", "name": "PUBG Mobile", "game_fields": ["userid"]})
 
     game_count = 0
     product_count = 0
@@ -3549,8 +3548,6 @@ def sync_catalog():
         if game_code.lower() == "pubgm":
             name = "PUBG Mobile"
         gid = bay2game_game_internal_id(game_code, name)
-        if gid == PUBG_GAME_ID and game_code.lower() != "pubgm":
-            continue
         fields = category.get("game_fields") or category.get("gameFields") or category.get("fields") or category.get("required_fields") or category.get("input_fields") or []
         names = _field_names(fields)
         requires_server = "serverid" in names or "zoneid" in names or "gamezoneid" in names
@@ -9642,9 +9639,19 @@ def get_games_api():
             telegram.append(cat)
         elif "freefire" in matn:
             freefire.append((("global" not in matn), len(freefire), cat))
-    natija = pubg + _telegram_bolimlari(barchasi, telegram)
-    if freefire:
-        natija.append(dict(min(freefire)[2], name="Free Fire Global"))
+    natija = _telegram_bolimlari(barchasi, telegram)
+    if pubg:
+        eng = min(enumerate(pubg), key=lambda x: (
+            "global" not in _norm(_bolim_kodi(x[1])),
+            _norm(_bolim_kodi(x[1])) not in ("pubgmobile", "pubgm"), x[0]))[1]
+        natija.append(dict(eng, name="PUBG Mobile", region="", server="", version=""))
+    glob = [c for global_emas, _, c in sorted(freefire, key=lambda x: x[:2]) if not global_emas]
+    if not glob:
+        _, data = bay2game_request("/products", {"game_code": "freefire_global"})
+        if data.get("ok") and data.get("products"):
+            glob = [{"game_code": "freefire_global", "game_fields": ["userid"]}]
+    if glob:
+        natija.append(dict(glob[0], name="Free Fire Global"))
     return natija
 
 
@@ -9686,6 +9693,7 @@ _eski_sync_catalog = sync_catalog
 
 def sync_catalog():
     xabarlar, holatlar = [], []
+    boshlandi = datetime.now().isoformat()
     for fn in (_eski_sync_catalog, sync_yupay_roblox_catalog, sync_yupay_google_play_catalog):
         try:
             ok, msg = fn()
@@ -9694,6 +9702,14 @@ def sync_catalog():
             ok, msg = False, str(exc)
         holatlar.append(ok)
         xabarlar.append(msg)
+    if holatlar[0]:
+        c = conn()
+        try:
+            c.execute("UPDATE games SET active=0 WHERE COALESCE(provider,'bay2game')='bay2game' "
+                      "AND COALESCE(updated_at,'')<?", (boshlandi,))
+            c.commit()
+        finally:
+            c.close()
     faqat_ruxsat_etilganlar()
     return any(holatlar), "\n".join(xabarlar)
 
