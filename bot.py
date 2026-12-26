@@ -9825,6 +9825,52 @@ def _parse_request_limit(self):
 WebAPIHandler.parse_request = _parse_request_limit
 
 
+# ---------- /tg: Telegram Stars/Premium tekshiruvi (faqat admin) ----------
+def _tg_hisobot():
+    qatorlar = []
+    for kod in ("telegram", "TELEGRAM", "Telegram", None):
+        status, data = bay2game_request("/products", {"game_code": kod} if kod else None)
+        matn = json.dumps(data, ensure_ascii=False, default=str)
+        topildi = re.findall(r"TELEGRAM_\w+", matn, re.I)
+        xato = "" if topildi else str(data.get("error") or data.get("message") or matn)[:200]
+        qatorlar.append(f"{kod or 'kodsiz'}: HTTP {status}, {len(set(topildi))} ta kod {topildi[:3]} {xato}")
+    bolimlar = [_bolim_kodi(c) for c in _eski_get_games_api() or []]
+    qatorlar.append("Bo'limlar: " + ", ".join(bolimlar)[:1500])
+    ok, xabar = sync_catalog()
+    qatorlar.append(f"Yangilash: {ok}\n{xabar[:600]}")
+    c = conn()
+    try:
+        n = c.execute("SELECT COUNT(*) FROM products WHERE active=1 AND "
+                      "UPPER(provider_product_code) LIKE ?", ("TELEGRAM%",)).fetchone()[0]
+    finally:
+        c.close()
+    qatorlar.append(f"Bazadagi faol Telegram paketlari: {n}")
+    matn = "\n\n".join(qatorlar)
+    return matn.replace(BAY2GAME_API_KEY, "***") if BAY2GAME_API_KEY else matn
+
+
+async def tg_tekshir(update, context):
+    set_request_db(context)
+    if is_child_bot(context) or update.effective_user.id != ADMIN_ID:
+        return
+    await update.message.reply_text("🔎 Tekshirilmoqda, 1-3 daqiqa kuting...")
+    try:
+        matn = await asyncio.to_thread(_tg_hisobot)
+    except Exception as exc:
+        log.exception("/tg xatosi")
+        matn = f"❌ Tekshiruv xatosi: {type(exc).__name__}"
+    await update.message.reply_text(matn[:4000])
+
+
+_eski_build_application = build_application
+
+
+def build_application(token, child=False):
+    app = _eski_build_application(token, child)
+    app.add_handler(CommandHandler("tg", tg_tekshir))
+    return app
+
+
 if __name__ == "__main__":
 
     main()
