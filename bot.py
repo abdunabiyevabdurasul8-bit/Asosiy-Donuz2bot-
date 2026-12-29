@@ -9918,6 +9918,36 @@ def ensure_external_schema():
     _eski_ensure_schema()
 
 
+# ---------- /kurs 12500: cbu.uz ulanmasa qo'lda kiritish (faqat admin) ----------
+async def kurs_buyrugi(update, context):
+    set_request_db(context)
+    if is_child_bot(context) or update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        rate = Decimal(context.args[0].replace(",", "."))
+        if not 8000 <= rate <= 30000:
+            raise ValueError
+    except Exception:
+        await update.message.reply_text(
+            f"Hozirgi kurs: {get_bay2game_usd_uzs()} so'm\nO'zgartirish: /kurs 12500")
+        return
+    set_setting("bay2game_usd_uzs", str(rate))
+    await update.message.reply_text(f"✅ Kurs: {rate} so'm. Narxlar yangilanmoqda...")
+    ok, xabar = await asyncio.to_thread(sync_catalog)
+    if ok:
+        await asyncio.to_thread(sync_all_child_catalogs)
+    await update.message.reply_text(f"{'✅' if ok else '❌'} {xabar[:1500]}")
+
+
+_build_oldingi = build_application
+
+
+def build_application(token, child=False):
+    app = _build_oldingi(token, child)
+    app.add_handler(CommandHandler("kurs", kurs_buyrugi))
+    return app
+
+
 if __name__ == "__main__":
 
     main()
