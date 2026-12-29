@@ -9948,6 +9948,26 @@ def build_application(token, child=False):
     return app
 
 
+# ---------- Dollar kursi: cbu.uz ulanmasa zaxira manba ----------
+# Zaxira kurs: https://www.exchangerate-api.com (open.er-api.com)
+_eski_kurs = update_bay2game_exchange_rate
+
+
+def update_bay2game_exchange_rate():
+    try:
+        return _eski_kurs()
+    except Exception as exc:
+        log.warning("cbu.uz ishlamadi, zaxira kurs olinadi: %s", exc)
+    r = requests.get("https://open.er-api.com/v6/latest/USD", timeout=15)
+    r.raise_for_status()
+    rate = Decimal(str(r.json()["rates"]["UZS"]))
+    if not 8000 <= rate <= 30000:
+        raise ValueError(f"Shubhali kurs: {rate}")
+    set_setting("bay2game_usd_uzs", str(rate))
+    log.info("Zaxira manbadan USD kursi: %s UZS", rate)
+    return rate
+
+
 if __name__ == "__main__":
 
     main()
