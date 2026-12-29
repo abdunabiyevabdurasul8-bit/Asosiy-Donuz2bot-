@@ -9887,6 +9887,37 @@ def build_application(token, child=False):
     return app
 
 
+# ---------- Eski "orders" jadvali (bot_id uuid) ----------
+_eski_ensure_schema = ensure_external_schema
+
+
+def ensure_external_schema():
+    if DATABASE_URL and active_db() == MAIN_DB:
+        c = conn()
+        try:
+            r = c.execute(
+                "SELECT data_type FROM information_schema.columns WHERE table_schema='public' "
+                "AND table_name='orders' AND column_name='bot_id'"
+            ).fetchone()
+            if r and r["data_type"] == "uuid":
+                # O'chirilmaydi: eski jadval nomi o'zgaradi, yangisi yaratiladi.
+                c.execute("ALTER TABLE orders RENAME TO orders_eski_" + datetime.now().strftime("%Y%m%d%H%M%S"))
+                c.execute(
+                    "CREATE TABLE orders(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "bot_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER, playpay_order_id TEXT, "
+                    "game_id INTEGER, paket_id INTEGER, product_name TEXT, player_id TEXT, "
+                    "fields_json TEXT, cost_usd REAL DEFAULT 0, charged_usd REAL DEFAULT 0, "
+                    "sale_price REAL DEFAULT 0, status TEXT, created_at TEXT, updated_at TEXT, "
+                    "notified TEXT DEFAULT '0')"
+                )
+                c.execute("ALTER TABLE orders ENABLE ROW LEVEL SECURITY")
+                c.commit()
+                log.info("orders jadvali yangidan yaratildi")
+        finally:
+            c.close()
+    _eski_ensure_schema()
+
+
 if __name__ == "__main__":
 
     main()
